@@ -246,6 +246,89 @@ td:first-child .chip { max-width: 100%; }
   color: var(--faint);
 }
 #departures p { margin: 6px 0; font-size: 12px; color: var(--dim); }
+
+/* Followed trains: the section that answers "where is my train now" without
+   finding the station again. Sits above the picker, because it is why the
+   reader came back. A card is one train: heading row always, detail unfolded. */
+#tracked { margin: 6px 0 2px; }
+#tracked h2 {
+  margin: 2px 0;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--faint);
+}
+#tracked:empty { display: none; }
+.tracked {
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  margin: 4px 0;
+  background: var(--panel);
+  overflow: hidden;
+}
+.tracked-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 3px 8px;
+  cursor: pointer;
+  user-select: none;
+}
+.tracked-title {
+  font-weight: 600;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tracked-minutes {
+  margin-left: auto;
+  color: var(--accent);
+  font-weight: 700;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.tracked-body { padding: 2px 8px 6px; }
+.tracked-body table { margin: 2px 0 4px; }
+.tracked-body td { height: 20px; font-size: 12px; padding: 1px 4px; }
+.tracked-body td.num { text-align: right; color: var(--dim); font-variant-numeric: tabular-nums; }
+.tracked-sub { margin: 4px 0 1px; }
+.tracked-foot { display: flex; justify-content: flex-end; }
+.unfollow {
+  border: 0;
+  background: transparent;
+  color: var(--dim);
+  font: inherit;
+  font-size: 11px;
+  padding: 3px 6px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.unfollow:hover { color: var(--ink); }
+
+/* The follow cell on a departures row: a whole column so a thumb can hit it.
+   The button itself is a small circle-plus; the cell is the target. */
+td.follow { width: 2.5rem; text-align: right; }
+.follow-btn {
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--dim);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  min-height: 20px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.follow-btn:hover { color: var(--ink); border-color: var(--faint); }
+.follow-btn[disabled] { opacity: 0.45; cursor: default; }
+th:last-child, td.follow { width: 3.5rem; }
 /* A platform heading, inline and quiet: a board labels each column, not each
    block with a paragraph. */
 h3, h4 {
@@ -336,8 +419,9 @@ td.no-platform { color: var(--faint); }
   /* Narrow, but still wide enough for the longest chip on the board: the
      Elizabeth line. Trimming this is what made "Elizabeth line" read as
      "Elizabeth li…" on a phone, which is the column that carries the colour. */
-  th:nth-child(1), td:nth-child(1) { width: 6.75rem; }
-  th:nth-child(3), td:nth-child(3) { width: 3rem; }
+  th:nth-child(1), td:nth-child(1) { width: 6.5rem; }
+  th:nth-child(3), td:nth-child(3) { width: 2.75rem; }
+  th:nth-child(4), td.follow { width: 3.25rem; }
   td { font-size: 12px; }
   td.minutes { font-size: 13px; }
   .chip { font-size: 10px; padding: 0 5px; }
@@ -356,6 +440,8 @@ td.no-platform { color: var(--faint); }
 <!-- The mode switches. Real buttons with aria-pressed, so a keyboard reaches
      them and a screen reader announces the state. -->
 <div id="toggles" role="group" aria-label="Transport modes"></div>
+
+<div id="tracked"></div>
 
 <label class="visually-hidden" for="search">Station</label>
 <input id="search" type="search" autocomplete="off" spellcheck="false"

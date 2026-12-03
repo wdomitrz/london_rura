@@ -243,6 +243,24 @@ pub struct Arrival {
     /// would put it under a switch the reader never touched. [`Departure`] is
     /// where it becomes concrete.
     pub mode: Option<Mode>,
+    /// `lineId`, in TfL's own case — "central", not "Central". Kept raw
+    /// because the vehicle endpoint filters on exactly this string; see
+    /// [`Departure::line_id`].
+    pub line_id: Option<String>,
+    /// The train itself, as TfL's `vehicleId`.
+    ///
+    /// Two things hang on it. **The duplicate train** — one arrival reported
+    /// by two of a station's ids is one train, and the vehicle id is what says
+    /// so (unique within a line, so the line joins the key). **The tracked
+    /// train** — it is the key the vehicle endpoint is asked for, and the one
+    /// field that turns a row on a board into a train that can be followed
+    /// across the network. `None` when TfL does not name the vehicle, which it
+    /// does not for every mode.
+    pub vehicle_id: Option<String>,
+    /// `expectedArrival`, kept raw so a duplicate train reported by two ids
+    /// can still be told apart when no vehicle id came with either: two
+    /// predictions of the same shape at different moments are different rows.
+    pub expected_arrival: Option<String>,
 }
 
 /// One row of a departures table: a line, its destination, and the minutes
@@ -255,6 +273,22 @@ pub struct Departure {
     pub minutes: i32,
     /// The mode this service runs on, when TfL named one.
     pub mode: Option<Mode>,
+    /// The train itself, when TfL names one — the key train tracking is asked
+    /// for, and the only part of a row that identifies the *service* rather
+    /// than the place and time. `None` when the wire did not name one, which
+    /// is also the case where tracking cannot follow the train.
+    pub vehicle_id: Option<String>,
+    /// `lineId` — the line's id in TfL's own case ("central", "elizabeth"),
+    /// not the display name ("Central") in [`Departure::line`].
+    ///
+    /// **The vehicle endpoint needs the id and nothing else will do.** A
+    /// vehicle id is unique only within its line, so following a train means
+    /// asking `/Vehicle/{id}/Arrivals` and keeping the answers whose `lineId`
+    /// matches this one — vehicle `001` answered for Central, District and
+    /// Northern at once, measured. Matching on the display name would filter
+    /// everything out, because the wire says "central" and the board says
+    /// "Central".
+    pub line_id: Option<String>,
 }
 
 /// A platform and the next few trains leaving it.
@@ -285,7 +319,6 @@ impl Board {
     pub fn is_empty(&self) -> bool {
         self.platforms.is_empty()
     }
-
     /// This board with every platform whose mode is switched off removed.
     ///
     /// **This is the mode toggles' whole effect on the timetable.** Before
@@ -328,6 +361,266 @@ impl Board {
     }
 }
 
+/// One station's arrivals, fetched across every id the station has.
+///
+/// The three outcomes a multi-id fetch can end in, kept distinct on purpose:
+/// a station merged across modes holds an id per mode, and no single id
+/// answers for all of them — so a fetch is now *several* requests, and "every
+/// request failed", "some failed" and "all succeeded" are three different
+/// things a board has to say.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CombinedFetch {
+    /// Every id's request failed. There is nothing to show, and the cause is
+    /// what the board says.
+    Failed(FetchCause),
+    /// Some ids failed and some succeeded. The arrivals that came back are
+    /// still the next half hour at this station — a partial board beats a
+    /// blank one — and the cause is named alongside, because arrivals
+    /// silently missing is exactly how the single-id app hid the Elizabeth
+    /// line.
+    Partial(Vec<Arrival>, FetchCause),
+    /// Every id's request succeeded.
+    Complete(Vec<Arrival>),
+}
+
+/// Why a request to TfL failed, in the two ways a board distinguishes.
+///
+/// Domain-level on purpose: [`crate::ui`] maps its richer fetch error onto
+/// this, the way it maps TfL's JSON onto [`Arrival`], so this module never
+/// needs a browser to reason about a board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchCause {
+    /// TfL answered 429: this app asked for too much, too quickly.
+    RateLimited,
+    /// No connection, a 5xx, a 404, or a body that could not be read.
+    Other,
+}
+
+/// Fold every id's arrivals into one station's arrivals, deduplicated.
+///
+/// `per_id` is one entry per stop-point id, the id alongside its result so a
+/// test can name what failed.
+///
+/// **The same train reported by two ids appears once.** Paddington's two
+/// Underground ids each answer `/Arrivals` for their own half of the station
+/// and an interchange's mode ids can overlap the same way; the train is the
+/// same train, and showing it twice reads as two trains. A train is
+/// identified by its vehicle id when TfL names one — which is unique **within
+/// a line**, so the line is part of the key and the same digits on two lines
+/// are two trains (measured: vehicle `001` answered for Central, District and
+/// Northern at once) — and by everything else the wire gives when it does not.
+///
+/// Of a duplicated pair the **earliest prediction is kept**: the arrivals are
+/// sorted by time first, so a stable walk retains the soonest sighting, which
+/// is the one a reader is waiting for.
+#[must_use]
+pub fn combine_boards(per_id: Vec<(Result<Vec<Arrival>, FetchCause>, String)>) -> CombinedFetch {
+    let mut arrivals: Vec<Arrival> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut first_failure: Option<FetchCause> = None;
+    let mut succeeded = 0usize;
+
+    for (result, _id) in per_id {
+        match result {
+            Ok(per_stop) => {
+                succeeded += 1;
+                arrivals.extend(per_stop);
+            }
+            Err(cause) => {
+                first_failure.get_or_insert(cause);
+            }
+        }
+    }
+
+    arrivals.sort_by_key(|arrival| arrival.time_to_station.unwrap_or(0));
+    arrivals.retain(|arrival| {
+        let key = match &arrival.vehicle_id {
+            Some(vehicle) => format!("{}|{vehicle}", arrival.line_name),
+            None => format!(
+                "{}|{}|{}|{}",
+                arrival.line_name,
+                arrival.platform.clone().unwrap_or_default(),
+                arrival.destination,
+                arrival.expected_arrival.as_deref().unwrap_or_default(),
+            ),
+        };
+        seen.insert(key)
+    });
+
+    match (first_failure, succeeded) {
+        (None, _) => CombinedFetch::Complete(arrivals),
+        (Some(cause), 0) => CombinedFetch::Failed(cause),
+        (Some(cause), _) => CombinedFetch::Partial(arrivals, cause),
+    }
+}
+
+/// What a partial multi-id fetch says, worded where the data is.
+#[must_use]
+pub fn partial_message(failure: FetchCause) -> &'static str {
+    match failure {
+        FetchCause::RateLimited => {
+            "Some boards at this station were rate-limited and may be short. \
+             Wait a moment and refresh."
+        }
+        FetchCause::Other => "Some boards at this station could not be reached and may be short.",
+    }
+}
+
+/// The vehicle endpoint: where a followed train's journey is read from.
+///
+/// `/Vehicle/{id}/Arrivals` answers with every station the vehicle is
+/// predicted at, across its whole remaining run — the only endpoint in the
+/// free API that follows one train. The id is **unique within a line only**,
+/// so the caller keeps the answers whose `lineId` matches the followed
+/// arrival's (see [`Departure::line_id`]); vehicle `001` answered for Central,
+/// District and Northern at once, measured 2026-12-02.
+pub const VEHICLE_ARRIVALS_URL: &str = "https://api.tfl.gov.uk/Vehicle/{id}/Arrivals";
+
+/// One station on a followed train's run, from the vehicle endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct VehicleArrival {
+    /// The station the prediction is for — "Woodford Underground Station",
+    /// full name, destination-cell rules do not apply here: this is a list of
+    /// stops, and the fuller name is the clearer one.
+    #[serde(rename = "stationName", default)]
+    pub station_name: String,
+    /// Where the train is right now, as TfL says it — "Left Aldgate East",
+    /// "At Woodford", "Between Hampstead and Golders Green". This is the
+    /// followed train's own location line, and it is the field the vehicle
+    /// endpoint has that a station board does not.
+    #[serde(default)]
+    pub current_location: String,
+    /// Which line this prediction is on. The filter field: predictions for
+    /// other lines sharing the vehicle id are dropped against it.
+    #[serde(rename = "lineId", default)]
+    pub line_id: Option<String>,
+    #[serde(rename = "timeToStation", default)]
+    pub time_to_station: Option<i32>,
+    /// The platform, where the endpoint knows one.
+    #[serde(rename = "platformName", default)]
+    pub platform_name: Option<String>,
+    /// Where this service is going, so the followed train's own destination
+    /// can be updated from the run rather than frozen at when tracking began.
+    #[serde(rename = "destinationName", default)]
+    pub destination_name: Option<String>,
+}
+
+/// A followed train, as the tracker shows it.
+///
+/// The pure half of train tracking: given the raw predictions for the vehicle,
+/// what the card says. The browser polls; this decides what the poll *means*.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrainStatus {
+    /// The train's own location, as the nearest prediction reports it.
+    pub current_location: String,
+    /// The destination the train is currently signed to.
+    pub destination: String,
+    /// Minutes until it reaches the station the prediction names.
+    pub minutes: i32,
+    /// The same countdown in seconds, as the poll read it.
+    ///
+    /// The minutes are what the card shows when the poll lands; the seconds
+    /// are what the *tick* needs, because a minute count read fifteen seconds
+    /// ago is fifteen seconds stale and a followed train's whole point is that
+    /// the number goes down while you watch. The tick subtracts the seconds
+    /// that have passed and re-floors, so the card counts down between polls
+    /// rather than stepping once a poll.
+    pub seconds: i32,
+    /// The platform it will arrive at, when the endpoint knows one.
+    pub platform: Option<String>,
+    /// How far away that makes it, in the tracker's three words.
+    pub state: TrainState,
+    /// The next stops, soonest first, capped at five.
+    pub next_stops: Vec<NextStop>,
+}
+
+/// One row of a followed train's next-stops table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NextStop {
+    pub station_name: String,
+    pub minutes: i32,
+}
+
+/// How far away a followed train is, in the tracker's three words.
+///
+/// The buckets are seconds, not minutes, because the interesting boundary is
+/// inside the first minute: "arriving" is the ninety seconds in which the
+/// reader should be walking to the platform, and a minute-granular bucket
+/// would spend it saying "1 min" the whole time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrainState {
+    /// At or inside the last minute: be at the platform now.
+    Arrived,
+    /// Inside the second minute: it is the next train.
+    Arriving,
+    /// Anything further out.
+    Approaching,
+}
+
+impl TrainState {
+    /// The word on the card.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            TrainState::Arrived => "Arrived",
+            TrainState::Arriving => "Arriving",
+            TrainState::Approaching => "Approaching",
+        }
+    }
+}
+
+/// A followed train's status from the raw predictions for its vehicle.
+///
+/// The predictions are filtered to the followed line by the caller — the
+/// vehicle id is not unique across lines — and arrive in any order; this sorts
+/// by time and reads the soonest as the train's present. The next-stops table
+/// takes the first five of the rest.
+///
+/// An empty prediction list is not an error here: it is the shape the endpoint
+/// gives when the run is over, and the caller words it. Every field a real
+/// response carries is defaulted, because a station name TfL has not filled in
+/// must not end a poll that had seven good rows behind it.
+#[must_use]
+pub fn train_status(mut predictions: Vec<VehicleArrival>) -> Option<TrainStatus> {
+    predictions.sort_by_key(|prediction| prediction.time_to_station.unwrap_or(0));
+    let next = predictions.first()?;
+    let seconds = next.time_to_station.unwrap_or(0);
+    Some(TrainStatus {
+        current_location: next.current_location.trim().to_string(),
+        destination: next
+            .destination_name
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        minutes: arrival_minutes(seconds),
+        seconds,
+        platform: next.platform_name.clone(),
+        state: match seconds {
+            ..=60 => TrainState::Arrived,
+            61..=120 => TrainState::Arriving,
+            _ => TrainState::Approaching,
+        },
+        next_stops: predictions
+            .iter()
+            .take(5)
+            .map(|prediction| NextStop {
+                station_name: prediction.station_name.trim().to_string(),
+                minutes: arrival_minutes(prediction.time_to_station.unwrap_or(0)),
+            })
+            .collect(),
+    })
+}
+
+/// How long a tracked train stays tracked after the app last saw it.
+///
+/// Two hours. A tracked train is a journey in progress — nobody follows the
+/// 17:12 to Epping for a day and a half — and without a cap the storage grows
+/// one dead card per tracked-and-forgotten train, each of which comes back at
+/// every launch asking TfL for a vehicle that has long since been renumbered.
+/// The age rides in the persisted card, so the purge costs one comparison.
+pub const TRACKED_TRAIN_TTL_MS: f64 = 2.0 * 60.0 * 60.0 * 1000.0;
+
 /// How many trains each platform table shows.
 ///
 /// The original app sliced each platform's list at ten. That is a board, not a
@@ -364,6 +657,18 @@ const LINE_COLOURS: &[(&str, &str)] = &[
     ("Piccadilly", "#003688"),
     ("Victoria", "#00A0E2"),
     ("Waterloo & City", "#95CDBA"),
+    // The Overground's six named routes, in service since 2024. TfL sends them
+    // as bare names on arrivals — measured at Highbury & Islington:
+    // `lineName: "Mildmay"`, `lineName: "Windrush"` — so the bare names are the
+    // keys. Before this table learned them, every Overground row on an
+    // interchange's board was the one orange mode fallback, and Mildmay's blue
+    // and the Lioness's yellow were indistinguishable from Windrush's red.
+    ("Mildmay", "#437EC1"),
+    ("Lioness", "#F1B41C"),
+    ("Windrush", "#EF4D5E"),
+    ("Suffragette", "#39B97A"),
+    ("Weaver", "#972861"),
+    ("Liberty", "#61686B"),
 ];
 
 /// The published colour of a line, or the grey default for a line this table
@@ -536,23 +841,48 @@ pub fn is_station(common_name: Option<&str>) -> bool {
     common_name.is_some_and(|name| !name.is_empty())
 }
 
+/// The stop point TfL sends once per hub, whose **id is the hub code itself** —
+/// `HUBBAN` for Bank, `HUBPAD` for Paddington. Measured 2026-12-02: 71 of these
+/// ride along in the tube response alone, every one a `stopType` of
+/// `TransportInterchange`. The id itself answers `/Arrivals` with an **empty
+/// array** — it is TfL's identity anchor for "these stops are one place", not a
+/// stop anything calls at — so it must never become the id the board fetches.
+/// What it is good for is its [`StopPoint::hub`]: two stops sharing a hub code
+/// are one station however their names spell it ("Highbury & Islington
+/// Underground Station" and "Highbury & Islington Rail Station" share
+/// `HUBHHY`; "Paddington (H&C Line)-Underground" and plain "Paddington" share
+/// `HUBPAD`).
+pub const HUB_ID_PREFIX: &str = "HUB";
+
 /// Whether an id is one the arrivals endpoint will answer for.
 ///
 /// Measured, and it is not the whole namespace. A stop point like Amersham
 /// appears in the mode response twice: as `940GZZLUAMS`, which returns four live
 /// Metropolitan trains, and as `0400ZZLUAMS0`, which returns **none** — an empty
 /// array, HTTP 200, no error. The outer-zone and stop-number-suffixed ids
-/// (`0400ZZ…`, `2100ZZ…`, `4900ZZ…`, anything ending in a digit after position
-/// nine) sit in the same responses and behave the same way.
+/// (`0400ZZ…`, `2100ZZ…`, `4900ZZ…`) sit in the same responses and behave the
+/// same way, and so do the `9100…` ids — the Elizabeth line's and Overground's
+/// *access areas* (`9100ABWDXR0`, "Abbey Wood Station"), which answer empty
+/// beside their live `910G…` parents.
 ///
 /// So an id appearing in a stop-point list is no evidence that it is worth
 /// requesting, and taking the first one a response happens to list produces a
 /// station that looks listed and shows no trains at all. That failure mode is
 /// what this predicate exists to prevent, and it is a rule learned by measuring
 /// the endpoint rather than read off a document.
+///
+/// A hub id (`HUB…`) is not requestable by definition — see
+/// [`HUB_ID_PREFIX`] — and it is also excluded here, so the predicate keeps
+/// its original meaning: "the arrivals endpoint answers for this id".
 #[must_use]
 pub fn is_requestable(id: &str) -> bool {
-    id.starts_with("940GZZ") || id.starts_with("910G")
+    if id.starts_with(HUB_ID_PREFIX) {
+        return false;
+    }
+    if id.starts_with("940GZZ") || id.starts_with("910G") {
+        return !id.starts_with("9100");
+    }
+    false
 }
 
 /// The modes TfL says a stop point is served by, mapped onto this app's set.
@@ -593,6 +923,11 @@ pub struct StopPoint {
     /// The neighbourhood, when TfL knows one.
     #[serde(rename = "localityName", default)]
     pub locality: Option<String>,
+    /// The TfL hub code, when this stop point belongs to one — the field the
+    /// interchange merge keys on. Absent on most single-mode stops and on the
+    /// older `9400…` ids.
+    #[serde(rename = "hubNaptanCode", default)]
+    pub hub: Option<String>,
 }
 
 /// The stations to offer, in the order to offer them, merged across modes.
@@ -605,35 +940,57 @@ pub struct StopPoint {
 /// "Acton Town" and "Acton Warren" keep a stable order and the result does not
 /// depend on the machine the tests run on.
 ///
-/// **Merging by name is the whole trick.** A station comes back once per mode
-/// that serves it, under a *different* stop-point id each time, and a reader
-/// thinks of Paddington as one place. The stop points for a name are folded
-/// together into one [`Station`] holding an id per mode, so the board can show
-/// the Underground's trains *and* the Elizabeth line's from one pick — which it
-/// could not before, because one id per station meant one mode's board and the
-/// rest silently returned nothing.
+/// **Merging is the whole trick, and it is keyed two ways.** A station comes
+/// back once per mode that serves it, under a *different* stop-point id each
+/// time, and a reader thinks of Paddington as one place. Two stop points that
+/// share a **hub code** ([`StopPoint::hub`]) are one station — that is what the
+/// code is for, and it folds pairs whose names do not match, the way
+/// "Paddington (H&C Line)-Underground" and plain "Paddington" are one
+/// Paddington. Two stop points with the same **bare place name**
+/// ([`interchange_key`]) are also one station, which is the fold that works for
+/// the 201 tube stops that carry no hub code at all. The two keys are unioned,
+/// so Bank's Underground and DLR stops fold through either.
 ///
-/// Bus, cycle and river stops are keyed by their own id instead of their name. A
-/// bus stop is named for the street it stands on, so "Oxford Circus Station" is
-/// a dozen different rows in any real list; folding them together would invent a
-/// station that does not exist, and keeping them apart is what lets a reader
-/// choose the one they are standing at.
+/// Bus, cycle and river stops are keyed by their own id instead of their name.
+/// A bus stop is named for the street it stands on, so "Oxford Circus Station"
+/// is a dozen different rows in any real list; folding them together would
+/// invent a station that does not exist, and keeping them apart is what lets a
+/// reader choose the one they are standing at.
 #[must_use]
 pub fn station_index(per_mode: Vec<(Mode, Vec<StopPoint>)>) -> Vec<Station> {
     let mut merged: Vec<Station> = Vec::new();
-    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // Three indexes into `merged`: the bare place name, the hub code, and —
+    // for the modes merged by id rather than by name — the stop-point id
+    // itself.
+    let mut by_name: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut by_hub: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut by_id: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
     for (mode, points) in per_mode {
         for point in points {
             let Some(name) = point.name.clone().filter(|name| !name.is_empty()) else {
                 continue;
             };
-            // A stop point the arrivals endpoint cannot answer for is only worth
-            // keeping if nothing requestable exists for this row. Amersham
-            // arrives as both `940GZZLUAMS` and `0400ZZLUAMS0`; keeping the
-            // second would let `id_for` pick it and show no trains.
             let requestable = is_requestable(&point.id);
-            if !requestable && !matches!(mode, Mode::Bus | Mode::Cycle | Mode::River) {
+            let is_bus_side = matches!(mode, Mode::Bus | Mode::Cycle | Mode::River);
+            let hub = point
+                .hub
+                .clone()
+                .filter(|hub| hub.starts_with(HUB_ID_PREFIX));
+            // The hub anchor itself: the `HUB…`-id row TfL sends once per
+            // interchange. It answers no arrivals, so it contributes no id —
+            // but its `commonName` is TfL's own name for the whole interchange
+            // ("Hammersmith", where its member stops are named after their
+            // lines), and it is the right name for the merged row.
+            let is_anchor = !requestable && !is_bus_side && hub.is_some();
+
+            // An id the arrivals endpoint cannot answer for is only worth
+            // keeping as a row at all if it is a bus-side stop keyed by its own
+            // id, or one of the hub anchors (`HUB…`), which exist to be merged
+            // through. Amersham arrives as both `940GZZLUAMS` and
+            // `0400ZZLUAMS0`; keeping the second would let `id_for` pick it and
+            // show no trains.
+            if !requestable && !is_bus_side && hub.is_none() {
                 continue;
             }
 
@@ -644,22 +1001,85 @@ pub fn station_index(per_mode: Vec<(Mode, Vec<StopPoint>)>) -> Vec<Station> {
             let mut modes = modes_of(&point.modes);
             modes.insert(mode);
 
-            let key = match mode {
-                Mode::Bus | Mode::Cycle | Mode::River => {
-                    format!("{}:{}", mode.api_name(), point.id)
+            let key_by_name = (!is_bus_side).then(|| interchange_key(&name));
+
+            // The row this stop point belongs to, if one is already open: the
+            // same hub, the same bare place name, or — for a bus-side stop —
+            // this exact id seen before.
+            let found = hub
+                .as_deref()
+                .and_then(|hub| by_hub.get(hub).copied())
+                .or_else(|| {
+                    key_by_name
+                        .as_deref()
+                        .and_then(|key| by_name.get(key).copied())
+                })
+                .or_else(|| is_bus_side.then(|| by_id.get(&point.id).copied()).flatten());
+            let at = match found {
+                Some(at) => at,
+                None => {
+                    // The row is *named* after the interchange, not after
+                    // whichever mode happened to be fetched first: once Bank's
+                    // Underground and DLR stops are one row, calling it "Bank
+                    // Underground Station" would name one half of it. The
+                    // bare place name is what a reader knows it by, and the
+                    // mode chips beside it say which halves it has. Bus, cycle
+                    // and river stops keep the street name TfL gave them; a
+                    // hub anchor is named what TfL names the interchange.
+                    let display = if is_bus_side || is_anchor {
+                        name.clone()
+                    } else {
+                        place_name(&name)
+                    };
+                    merged.push(Station {
+                        ids: Vec::new(),
+                        name: display,
+                        names: Vec::new(),
+                        locality: point.locality.clone(),
+                        detail: None,
+                        detail_asked: false,
+                        modes: ModeSet::empty(),
+                    });
+                    let at = merged.len() - 1;
+                    if let Some(key) = key_by_name.as_deref() {
+                        by_name.insert(key.to_string(), at);
+                    }
+                    if let Some(hub) = hub.as_deref() {
+                        by_hub.insert(hub.to_string(), at);
+                    }
+                    if is_bus_side {
+                        by_id.insert(point.id.clone(), at);
+                    }
+                    at
                 }
-                // Rail modes merge on the bare place name, not the raw
-                // `commonName`: that is what folds "Bank Underground Station"
-                // and "Bank DLR Station" into one row. Bus, cycle and river
-                // stops keep their own id, because a bus stop is named for the
-                // street and several share it — folding those together would
-                // invent a stop that does not exist.
-                _ => interchange_key(&name),
             };
-            if let Some(at) = index.get(&key).copied() {
-                let station = &mut merged[at];
-                // A requestable id replaces a non-requestable one for the
-                // same station, rather than sitting beside it.
+
+            let station = &mut merged[at];
+            // The row's display name comes from a stop the board can fetch:
+            // the access areas (`9100…`) arrive first in their response and
+            // are named like real stops ("Abbey Wood Station"), so the row
+            // would open under a name for a board that answers empty. The
+            // first *requestable* stop point names the row; a hub anchor
+            // names nothing.
+            if requestable && station.ids.is_empty() {
+                station.name = match is_anchor {
+                    true => station.name.clone(),
+                    false => place_name(&name),
+                };
+            }
+            // Only a name TfL puts on a stop the board can actually request is
+            // kept for search. The hub anchor's bare "Paddington" adds nothing
+            // a real stop point's name has not already given the row, and the
+            // outer-zone ids name halves no reader is standing in.
+            if requestable && !station.names.contains(&name) {
+                station.names.push(name);
+            }
+            // A hub anchor contributes its merge key and nothing else: its id
+            // answers no arrivals (measured), so it must never become an id
+            // the board fetches.
+            if requestable || is_bus_side {
+                // A requestable id replaces a non-requestable one for the same
+                // mode, rather than sitting beside it.
                 match station
                     .ids
                     .iter()
@@ -672,38 +1092,17 @@ pub fn station_index(per_mode: Vec<(Mode, Vec<StopPoint>)>) -> Vec<Station> {
                         }
                     }
                 }
-                station.modes = station.modes.union(modes);
-                if !station.names.contains(&name) {
-                    station.names.push(name);
-                }
-                if station.locality.is_none() {
-                    station.locality = point.locality;
-                }
-            } else {
-                // The row is *named* after the interchange, not after
-                // whichever mode happened to be fetched first: once Bank's
-                // Underground and DLR stops are one row, calling it "Bank
-                // Underground Station" would name one half of it. The
-                // bare place name is what a reader knows it by, and the
-                // mode chips beside it say which halves it has. Bus, cycle
-                // and river stops keep the street name TfL gave them.
-                let display = match mode {
-                    Mode::Bus | Mode::Cycle | Mode::River => name.clone(),
-                    _ => place_name(&name),
-                };
-                merged.push(Station {
-                    ids: vec![(mode, point.id.clone())],
-                    name: display,
-                    names: vec![name],
-                    locality: point.locality.clone(),
-                    detail: None,
-                    detail_asked: false,
-                    modes,
-                });
-                index.insert(key, merged.len() - 1);
+            }
+            station.modes = station.modes.union(modes);
+            if station.locality.is_none() {
+                station.locality = point.locality;
             }
         }
     }
+
+    // A row that ended up with no id at all — a hub whose every member was
+    // dropped — has no board to show and no search hit worth offering.
+    merged.retain(|station| !station.ids.is_empty());
 
     for station in &mut merged {
         // `id_for` takes the earliest enabled mode, so the order has to be the
@@ -744,6 +1143,44 @@ pub fn station_index(per_mode: Vec<(Mode, Vec<StopPoint>)>) -> Vec<Station> {
 /// trailing one, so a place genuinely named after a mode survives and only
 /// something left behind can be the result.
 pub fn place_name(name: &str) -> String {
+    let tidy = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut words: Vec<&str> = tidy.split(' ').collect();
+    let lowered: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+    for suffix in MODE_STATION_SUFFIXES {
+        let tail: Vec<&str> = suffix.trim_start().split(' ').collect();
+        if words.len() > tail.len()
+            && lowered[lowered.len() - tail.len()..]
+                .iter()
+                .map(String::as_str)
+                .eq(tail.iter().copied())
+        {
+            words.truncate(words.len() - tail.len());
+            return words.join(" ");
+        }
+    }
+    tidy
+}
+
+/// The station name a destination cell shows.
+///
+/// TfL sends destinations as full stop-point names — "Euston Underground
+/// Station", "Highbury & Islington Rail Station" — and a departures board
+/// shows the place: "Euston", "Highbury & Islington". The mode-stamped tail is
+/// removed word by word, case-insensitively, longest tail first, with the same
+/// vocabulary [`MODE_STATION_SUFFIXES`] already has, so one table governs both
+/// ends of the app.
+///
+/// **The one thing deliberately not done is the source app's "London " strip.**
+/// `normalize_station_name` there removes a leading "London " from every
+/// destination, which renders *London Bridge* as "Bridge" and *London Fields*
+/// as "Fields" — measured: of the six station names on the network that start
+/// with "London ", four ("Bridge", "City Airport", "Euston", "Fields") are
+/// mutilated by the strip and only the Paddington and Liverpool Street rail
+/// forms ("London Paddington Rail Station" → "Paddington") genuinely want it.
+/// A rule that breaks four real names to tidy two is not a rule worth porting,
+/// so a destination keeps its "London" and reads "London Bridge".
+#[must_use]
+pub fn destination_name(name: &str) -> String {
     let tidy = name.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut words: Vec<&str> = tidy.split(' ').collect();
     let lowered: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
@@ -839,7 +1276,7 @@ impl<'a> Search<'a> {
     /// Underground on is never offered a bus stop they cannot board.
     #[must_use]
     pub fn query(&self, query: &str, enabled: ModeSet) -> Vec<&'a Station> {
-        let needle = query.trim().to_lowercase();
+        let needle = search_key(query.trim());
         if needle.is_empty() {
             return Vec::new();
         }
@@ -885,11 +1322,11 @@ pub const SEARCH_LIMIT: usize = 12;
 /// "Brixton" is both the display name and a prefix of the full one — is decided
 /// by the name the reader will read.
 fn best_score(station: &Station, needle: &str) -> Option<u8> {
-    let display = score(&station.name.to_lowercase(), needle);
+    let display = score(&search_key(&station.name), needle);
     let named = station
         .names
         .iter()
-        .filter_map(|name| score(&name.to_lowercase(), needle))
+        .filter_map(|name| score(&search_key(name), needle))
         .max();
     match (display, named) {
         (Some(display), Some(named)) => Some(display.max(named)),
@@ -964,6 +1401,37 @@ fn subsequence(name: &str, needle: &str) -> bool {
     true
 }
 
+/// Fold a name or query the way a reader types it: separators collapse to
+/// single spaces, and everything that is neither letter nor digit disappears.
+///
+/// **"kings cross" must find "King's Cross".** The apostrophe in TfL's name is
+/// invisible to someone typing on a phone's main keyboard, and every other
+/// punctuation mark has the same property: "K X S P" is typed without them,
+/// "Earls Court" without its apostrophe, "St Pancras" without its period.
+/// Folding both sides of the comparison — query and name — means the rank
+/// rules above operate on the same string on both ends, and none of them has
+/// to know that punctuation exists.
+///
+/// Digits survive: "Paddington" is a station and nothing else, but bus route
+/// numbers and the numbered terminals live in names too, and "388" must stay
+/// "388". A letter with an accent folds to its lowercase self and keeps the
+/// accent, because TfL's names have few of them and stripping one that is
+/// *meant* would corrupt the match.
+fn search_key(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    let mut previous_was_space = true;
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            folded.extend(c.to_lowercase());
+            previous_was_space = false;
+        } else if !previous_was_space {
+            folded.push(' ');
+            previous_was_space = true;
+        }
+    }
+    folded.trim_end().to_string()
+}
+
 /// The whole departures board for one station's arrivals.
 ///
 /// **Grouping is by mode as well as by platform.** This is what lets a mode
@@ -1029,6 +1497,8 @@ fn departure_of(arrival: &Arrival) -> Departure {
         destination: arrival.destination.clone(),
         minutes: minutes_until(arrival),
         mode: arrival.mode,
+        vehicle_id: arrival.vehicle_id.clone(),
+        line_id: arrival.line_id.clone(),
     }
 }
 
@@ -1246,6 +1716,7 @@ mod tests {
             name: name.map(str::to_string),
             modes: Vec::new(),
             locality: None,
+            hub: None,
         }
     }
 
@@ -1256,6 +1727,18 @@ mod tests {
             name: Some(name.to_string()),
             modes: modes.iter().map(|m| (*m).to_string()).collect(),
             locality: None,
+            hub: None,
+        }
+    }
+
+    /// A stop point carrying a hub code — every real station has one now.
+    fn hub_stop(id: &str, name: &str, hub: &str) -> StopPoint {
+        StopPoint {
+            id: id.to_string(),
+            name: Some(name.to_string()),
+            modes: Vec::new(),
+            locality: None,
+            hub: Some(hub.to_string()),
         }
     }
 
@@ -1267,6 +1750,9 @@ mod tests {
             time_to_station: Some(seconds),
             platform: platform.map(str::to_string),
             mode: None,
+            vehicle_id: None,
+            expected_arrival: None,
+            line_id: None,
         }
     }
 
@@ -1462,6 +1948,265 @@ mod tests {
         assert!(!is_requestable("0400ZZLUAMS0"));
         assert!(!is_requestable("2100ZZLUCXY0"));
         assert!(!is_requestable("490000173RC"));
+        // The access areas — `9100…`, "Abbey Wood Station" among them —
+        // answer /Arrivals with an empty array beside their live `910G…`
+        // parents. Measured, and the reason the picker showed "Abbey Wood
+        // Station" with a dead board.
+        assert!(!is_requestable("9100ABWDXR0"));
+        // The hub anchors are identity rows, not stops: measured, HUBBAN,
+        // HUBPAD, HUBSRA and HUBCAW all answer /Arrivals with an empty array.
+        // An id that must never be fetched must also never be chosen.
+        assert!(!is_requestable("HUBBAN"));
+        assert!(!is_requestable("HUBPAD"));
+    }
+
+    /// Two stops sharing a TfL hub code are one station, however their names
+    /// spell it — the fold the name match cannot make.
+    ///
+    /// Measured hub pairs whose names disagree: Highbury & Islington's tube and
+    /// Overground stops share `HUBHHY`; Whitechapel's three share `HUBZWL`;
+    /// Paddington's H&C-side stop is named "Paddington (H&C
+    /// Line)-Underground" beside plain "Paddington" under `HUBPAD`.
+    #[test]
+    fn a_hub_folds_stops_their_names_do_not() {
+        let index = station_index(vec![
+            (
+                Mode::Tube,
+                vec![hub_stop(
+                    "940GZZLUHAI",
+                    "Highbury & Islington Underground Station",
+                    "HUBHHY",
+                )],
+            ),
+            (
+                Mode::Overground,
+                vec![hub_stop(
+                    "910GHGHI",
+                    "Highbury & Islington Rail Station",
+                    "HUBHHY",
+                )],
+            ),
+        ]);
+        assert_eq!(index.len(), 1, "one hub, one row: {index:?}");
+        assert_eq!(index[0].ids.len(), 2, "both modes' ids on the row");
+        assert_eq!(index[0].id_for(ModeSet::all()), Some("940GZZLUHAI"));
+    }
+
+    /// The hub anchor itself — the stop point whose id *is* the hub code — is
+    /// merged through and contributes no id, because measured it answers no
+    /// arrivals; and a hub it anchors alone still produces the station with
+    /// its real id, not the anchor's.
+    #[test]
+    fn a_hub_anchor_is_merged_through_not_fetched() {
+        let index = station_index(vec![
+            (Mode::Tube, vec![stop("HUBBAN", Some("Bank"))]),
+            (
+                Mode::Tube,
+                vec![stop("940GZZLUBNK", Some("Bank Underground Station"))],
+            ),
+        ]);
+        assert_eq!(index.len(), 1, "the anchor joins the station: {index:?}");
+        let station = &index[0];
+        assert_eq!(
+            station.id_for(ModeSet::all()),
+            Some("940GZZLUBNK"),
+            "the anchor's dead id must never be the one fetched"
+        );
+        assert!(
+            station.ids.iter().all(|(_, id)| id != "HUBBAN"),
+            "no id on the row is the anchor"
+        );
+    }
+
+    /// The access areas — `9100…` ids, named like real stops ("Abbey Wood
+    /// Station") — neither break a row nor lead one. Measured: the Elizabeth
+    /// line lists `9100ABWDXR0` and `9100ABWDXR1` beside the live
+    /// `910GABWDXR`, all under one hub, and the `9100…` pair answers empty.
+    /// The row exists, is named after the live stop, and every id on it is
+    /// one arrivals answers.
+    #[test]
+    fn an_access_area_neither_splits_a_hub_row_nor_leads_it() {
+        let index = station_index(vec![(
+            Mode::Elizabeth,
+            vec![
+                hub_stop("9100ABWDXR0", "Abbey Wood Station", "HUBABW"),
+                hub_stop("9100ABWDXR1", "Abbey Wood Station", "HUBABW"),
+                hub_stop("910GABWDXR", "Abbey Wood", "HUBABW"),
+                hub_stop("HUBABW", "Abbey Wood", "HUBABW"),
+            ],
+        )]);
+        assert_eq!(index.len(), 1, "one hub, one row: {index:?}");
+        let station = &index[0];
+        assert_eq!(
+            station.id_for(ModeSet::all()),
+            Some("910GABWDXR"),
+            "the board asks the live stop, not an access area"
+        );
+        assert_eq!(
+            station.name, "Abbey Wood",
+            "the row is named after a stop the board can actually fetch"
+        );
+        assert!(
+            station.ids.iter().all(|(_, id)| is_requestable(id)),
+            "every id on the row answers arrivals: {:?}",
+            station.ids
+        );
+    }
+
+    /// The name fold still merges what it always did — the stops with no hub
+    /// code, which is most of the tube — and only where the names genuinely
+    /// agree.
+    #[test]
+    fn the_name_fold_still_merges_hubless_stops() {
+        // Acton Town appears once per serving mode, under the same name, with
+        // no hub code — the shape most interchange merges took before hubs.
+        let index = station_index(vec![
+            (
+                Mode::Tube,
+                vec![stop("940GZZLUACT", Some("Acton Town Underground Station"))],
+            ),
+            (
+                Mode::Overground,
+                vec![stop("910GACTNML", Some("Acton Town Underground Station"))],
+            ),
+        ]);
+        assert_eq!(index.len(), 1, "one place, one row: {index:?}");
+        assert_eq!(index[0].ids.len(), 2);
+    }
+
+    /// A parenthesised line qualifier keeps two stations apart, hub or no hub.
+    ///
+    /// "Edgware Road (Bakerloo)" and "Edgware Road (Circle Line)" are two
+    /// Underground stations a few hundred metres apart, each answering its own
+    /// arrivals — folding them into one row would show both boards under one
+    /// name, and TfL has never treated them as one place. Their bare place
+    /// names differ after the mode tail comes off, because the qualifier is
+    /// part of the place.
+    #[test]
+    fn parenthesised_qualifiers_keep_separate_stations_separate() {
+        let index = station_index(vec![
+            (
+                Mode::Tube,
+                vec![stop(
+                    "940GZZLUERB",
+                    Some("Edgware Road (Bakerloo) Underground Station"),
+                )],
+            ),
+            (
+                Mode::Tube,
+                vec![stop(
+                    "940GZZLUERC",
+                    Some("Edgware Road (Circle Line) Underground Station"),
+                )],
+            ),
+        ]);
+        assert_eq!(index.len(), 2, "two stations: {index:?}");
+    }
+
+    /// Paddington: two tube ids, one Elizabeth line id, all kept and all
+    /// fetched — the station the single-id-per-mode app half-showed.
+    #[test]
+    fn an_interchange_keeps_every_id_it_answers_for() {
+        let index = station_index(vec![
+            (
+                Mode::Tube,
+                vec![
+                    hub_stop("940GZZLUPAC", "Paddington Underground Station", "HUBPAD"),
+                    hub_stop("940GZZLUPAH", "Paddington (H&C Line)-Underground", "HUBPAD"),
+                ],
+            ),
+            (
+                Mode::Elizabeth,
+                vec![hub_stop("910GPADTLL", "Paddington", "HUBPAD")],
+            ),
+        ]);
+        assert_eq!(index.len(), 1, "one Paddington: {index:?}");
+        assert_eq!(index[0].ids.len(), 3, "two tube ids plus Elizabeth");
+        assert_eq!(index[0].name, "Paddington");
+    }
+
+    /// One train reported by two of a station's ids is shown once — the
+    /// earliest prediction — identified by its vehicle id within its line.
+    #[test]
+    fn a_train_reported_by_two_ids_appears_once() {
+        let mut first = arrival_on("Central", "Epping", Some("Platform 1"), 120, Mode::Tube);
+        first.vehicle_id = Some("001".to_string());
+        first.line_id = Some("central".to_string());
+        let mut again = first.clone();
+        again.time_to_station = Some(180);
+        let mut other_line = first.clone();
+        other_line.line_name = "District".to_string();
+        other_line.line_id = Some("district".to_string());
+
+        let combined = combine_boards(vec![
+            (Ok(vec![first]), "940GZZLUPAC".to_string()),
+            (Ok(vec![again, other_line]), "940GZZLUPAH".to_string()),
+        ]);
+        let CombinedFetch::Complete(arrivals) = combined else {
+            panic!("every id succeeded: {combined:?}");
+        };
+        assert_eq!(
+            arrivals.len(),
+            2,
+            "the duplicate is gone, the other line's 001 stays: {arrivals:?}"
+        );
+    }
+
+    /// A train with no vehicle id — buses, some river services — is
+    /// deduplicated on everything else the wire gives, including the moment
+    /// of the prediction, so two genuinely different buses at one stop are
+    /// not collapsed into one.
+    #[test]
+    fn vehicles_without_ids_are_kept_apart_by_their_predictions() {
+        let mut bus = arrival_on("88", "Crystal Palace", Some("Stop C"), 240, Mode::Bus);
+        bus.expected_arrival = Some("2026-12-02T12:00:00Z".to_string());
+        let mut other = bus.clone();
+        other.time_to_station = Some(300);
+        other.expected_arrival = Some("2026-12-02T12:05:00Z".to_string());
+        let same = bus.clone();
+
+        let combined = combine_boards(vec![
+            (Ok(vec![bus]), "490000173RC".to_string()),
+            (Ok(vec![other, same]), "490000173RG".to_string()),
+        ]);
+        let CombinedFetch::Complete(arrivals) = combined else {
+            panic!("every id succeeded: {combined:?}");
+        };
+        // `other` differs in its prediction moment and stays; `same` is the
+        // identical prediction seen twice and collapses.
+        assert_eq!(arrivals.len(), 2, "{arrivals:?}");
+    }
+
+    /// The three outcomes of a multi-id fetch are kept distinct: every id
+    /// failing is a failure, some failing is a partial board *and* a named
+    /// cause, none failing is complete.
+    #[test]
+    fn a_partial_fetch_is_a_board_and_a_cause() {
+        let ok = Ok(vec![arrival_on("Central", "Epping", None, 60, Mode::Tube)]);
+        // One of two failed: the board is still there, and says which id's
+        // fetch failed.
+        let combined = combine_boards(vec![
+            (ok.clone(), "first".to_string()),
+            (Err(FetchCause::Other), "second".to_string()),
+        ]);
+        let CombinedFetch::Partial(arrivals, cause) = combined else {
+            panic!("a partial failure is not a total one: {combined:?}");
+        };
+        assert_eq!(arrivals.len(), 1);
+        assert_eq!(cause, FetchCause::Other);
+        assert!(partial_message(FetchCause::Other).contains("could not be reached"));
+
+        // Both failed: no board, only the cause.
+        let combined = combine_boards(vec![
+            (Err(FetchCause::RateLimited), "first".to_string()),
+            (Err(FetchCause::RateLimited), "second".to_string()),
+        ]);
+        assert_eq!(combined, CombinedFetch::Failed(FetchCause::RateLimited));
+        assert!(partial_message(FetchCause::RateLimited).contains("rate-limited"));
+
+        // All succeeded, with duplicates across ids folded.
+        let combined = combine_boards(vec![(ok, "first".to_string())]);
+        assert!(matches!(combined, CombinedFetch::Complete(_)));
     }
 
     /// The response's mode is authoritative and TfL's own array widens it.
@@ -1633,6 +2378,131 @@ mod tests {
         assert_eq!(arrival_minutes(3600), 60);
     }
 
+    /// Destination cells show the place, not the stop point: the mode-stamped
+    /// tail comes off, "London" does not.
+    ///
+    /// The "London " prefix strip the source of this port applies is measured
+    /// wrong — of six real "London …" names it mutilates four, "London Bridge"
+    /// to "Bridge" among them — and is deliberately not ported. Every one of
+    /// these cases is a real name from the measured station list or a real
+    /// destination from a live arrivals response.
+    #[test]
+    fn destinations_show_the_place() {
+        assert_eq!(destination_name("Euston Underground Station"), "Euston");
+        assert_eq!(
+            destination_name("Highbury & Islington Rail Station"),
+            "Highbury & Islington"
+        );
+        assert_eq!(
+            destination_name("Bank DLR Station"),
+            "Bank",
+            "an interchange's DLR tail is a mode stamp too"
+        );
+        // The measured refusals: stripping "London " would break all four.
+        assert_eq!(
+            destination_name("London Bridge Underground Station"),
+            "London Bridge"
+        );
+        assert_eq!(
+            destination_name("London Fields Rail Station"),
+            "London Fields"
+        );
+        assert_eq!(
+            destination_name("London City Airport DLR Station"),
+            "London City Airport"
+        );
+        assert_eq!(destination_name("Epping Underground Station"), "Epping");
+        // A name with nothing to strip is itself, and so is a whitespace mess.
+        assert_eq!(destination_name("Ealing Broadway"), "Ealing Broadway");
+        assert_eq!(
+            destination_name("  Check   Front of Train  "),
+            "Check Front of Train"
+        );
+    }
+
+    /// A followed train's card, from the raw predictions for its vehicle.
+    #[test]
+    fn a_tracked_train_is_sorted_bucketed_and_capped() {
+        let prediction = |station: &str, seconds: i32, location: &str| VehicleArrival {
+            station_name: station.to_string(),
+            current_location: location.to_string(),
+            line_id: Some("central".to_string()),
+            time_to_station: Some(seconds),
+            platform_name: Some("Platform 1".to_string()),
+            destination_name: Some("Epping Underground Station".to_string()),
+        };
+        // Deliberately out of order: the run's stops arrive in line order, not
+        // time order.
+        let status = train_status(vec![
+            prediction("Loughton", 480, ""),
+            prediction("Woodford", 4, "At Woodford"),
+            prediction("Snaresbrook", 244, "Left Leytonstone"),
+            prediction("South Woodford", 124, ""),
+            prediction("Leyton", 600, ""),
+            prediction("Betts Field Junction", 700, ""),
+        ])
+        .expect("predictions");
+        assert_eq!(status.minutes, 0, "the soonest prediction is the present");
+        assert_eq!(status.state, TrainState::Arrived, "four seconds out");
+        assert_eq!(status.current_location, "At Woodford");
+        assert_eq!(status.destination, "Epping Underground Station");
+        let stations: Vec<&str> = status
+            .next_stops
+            .iter()
+            .map(|stop| stop.station_name.as_str())
+            .collect();
+        assert_eq!(
+            stations,
+            [
+                "Woodford",
+                "South Woodford",
+                "Snaresbrook",
+                "Loughton",
+                "Leyton"
+            ],
+            "five rows, soonest first, capped"
+        );
+        assert_eq!(
+            status.next_stops[1].minutes, 2,
+            "124 s is two minutes floored"
+        );
+    }
+
+    /// The three state buckets sit at the seconds that matter, and an empty
+    /// prediction list is not an error but a `None`.
+    #[test]
+    fn the_state_buckets_and_the_empty_run() {
+        let prediction = |seconds: i32| VehicleArrival {
+            station_name: "Woodford".to_string(),
+            current_location: String::new(),
+            line_id: Some("central".to_string()),
+            time_to_station: Some(seconds),
+            platform_name: None,
+            destination_name: None,
+        };
+        assert_eq!(
+            train_status(vec![prediction(0)]).unwrap().state,
+            TrainState::Arrived
+        );
+        assert_eq!(
+            train_status(vec![prediction(60)]).unwrap().state,
+            TrainState::Arrived
+        );
+        assert_eq!(
+            train_status(vec![prediction(61)]).unwrap().state,
+            TrainState::Arriving
+        );
+        assert_eq!(
+            train_status(vec![prediction(120)]).unwrap().state,
+            TrainState::Arriving
+        );
+        assert_eq!(
+            train_status(vec![prediction(121)]).unwrap().state,
+            TrainState::Approaching
+        );
+        assert!(train_status(Vec::new()).is_none(), "the run is over");
+    }
+
     /// A negative `timeToStation` — a train that has gone but is still listed —
     /// floors towards minus infinity and so shows a negative count, as the
     /// original did.
@@ -1716,9 +2586,46 @@ mod tests {
             ("Piccadilly", "#003688"),
             ("Victoria", "#00A0E2"),
             ("Waterloo & City", "#95CDBA"),
+            ("Mildmay", "#437EC1"),
+            ("Lioness", "#F1B41C"),
+            ("Windrush", "#EF4D5E"),
+            ("Suffragette", "#39B97A"),
+            ("Weaver", "#972861"),
+            ("Liberty", "#61686B"),
         ] {
             assert_eq!(line_colour(line), colour, "{line}");
         }
+    }
+
+    /// The Overground's six sister lines are on the wire as bare names —
+    /// measured at Highbury & Islington, where arrivals carry
+    /// `lineName: "Mildmay"` and `lineName: "Windrush"` — and each must keep
+    /// its own colour rather than every one falling to the orange mode
+    /// fallback. A board of six identically orange routes is six routes a
+    /// reader cannot tell apart, which is the exact failure the sister-line
+    /// naming exists to end.
+    #[test]
+    fn the_overground_sister_lines_have_their_own_colours() {
+        for line in [
+            "Mildmay",
+            "Lioness",
+            "Windrush",
+            "Suffragette",
+            "Weaver",
+            "Liberty",
+        ] {
+            assert_ne!(
+                departure_colour(line, Some(Mode::Overground)),
+                Mode::Overground.colour(),
+                "{line} must not wear the plain Overground orange"
+            );
+        }
+        // The bare word TfL also sends, without a route name, keeps the mode
+        // fallback: that is the one shape the sister lines do not cover.
+        assert_eq!(
+            departure_colour("London Overground", Some(Mode::Overground)),
+            Mode::Overground.colour()
+        );
     }
 
     /// A line the table has never heard of is grey, and the grey is the published
@@ -1848,6 +2755,9 @@ mod tests {
                 time_to_station: a["timeToStation"].as_i64().map(|s| s as i32),
                 platform: a["platformName"].as_str().map(str::to_string),
                 mode: a["modeName"].as_str().and_then(Mode::from_api_name),
+                vehicle_id: a["vehicleId"].as_str().map(str::to_string),
+                expected_arrival: a["expectedArrival"].as_str().map(str::to_string),
+                line_id: a["lineId"].as_str().map(str::to_string),
             })
             .collect();
         let board = board(parsed);
@@ -2145,6 +3055,43 @@ mod tests {
             "a dropped letter must still find Brixton: {:?}",
             found.iter().map(|s| &s.name).collect::<Vec<_>>()
         );
+    }
+
+    /// Punctuation folds away on both sides of the comparison: the query a
+    /// phone keyboard produces finds the name TfL punctuates.
+    ///
+    /// "Kings Cross" is typed without the apostrophe, "St Pancras" without the
+    /// period — and the ranks must agree on the folded forms, so "kings" is a
+    /// *prefix* match on "Kings Cross", not a fuzzy fallback.
+    #[test]
+    fn a_query_without_punctuation_finds_the_punctuated_name() {
+        let stations = station_index(vec![(
+            Mode::Tube,
+            vec![
+                stop(
+                    "940GZZLUKSX",
+                    Some("Kings Cross St. Pancras Underground Station"),
+                ),
+                stop("940GZZLUEC", Some("Earl's Court Underground Station")),
+                stop("940GZZLUQPS", Some("Queen's Park Underground Station")),
+            ],
+        )]);
+        let search = Search::new(&stations);
+        let found = search.query("kings cross", ModeSet::all());
+        assert_eq!(
+            found.first().map(|s| s.name.as_str()),
+            Some("Kings Cross St. Pancras"),
+            "the apostrophe TfL omits here must not matter: {:?}",
+            found.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+        // Same rule, word-boundary rank: "court" starts a word in a folded
+        // "earls court", where the raw apostrophe would have hidden it.
+        let found = search.query("Earls Court", ModeSet::all());
+        assert_eq!(found.first().map(|s| s.name.as_str()), Some("Earl's Court"));
+        // And the exact-name rank survives folding: "queens park" *is* the
+        // name once both sides fold.
+        let found = search.query("queens park", ModeSet::all());
+        assert_eq!(found.first().map(|s| s.name.as_str()), Some("Queen's Park"));
     }
 
     /// An empty query offers nothing, rather than all 2,700 stations.
