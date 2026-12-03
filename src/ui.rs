@@ -32,9 +32,11 @@ use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{Document, Element, HtmlInputElement, Location, Response, UrlSearchParams, Window};
 
 use crate::departures::{
-    board, departure_colour, fallback_queries, line_ink, station_index, Arrival, Board, Platform,
-    Search, SearchResponse, Station, StopDetail, StopPoint, StopPointDetail, StopPointList,
-    ARRIVALS_BASE, FETCHED_MODES, MODE_STOPS_URL, SEARCH_BASE,
+    board, combine_boards, departure_colour, destination_name, fallback_queries, line_ink,
+    partial_message, station_index, train_status, Arrival, Board, CombinedFetch, Departure,
+    FetchCause, Platform, Search, SearchResponse, Station, StopDetail, StopPoint, StopPointDetail,
+    StopPointList, TrainState, TrainStatus, VehicleArrival, ARRIVALS_BASE, FETCHED_MODES,
+    MODE_STOPS_URL, SEARCH_BASE, TRACKED_TRAIN_TTL_MS, VEHICLE_ARRIVALS_URL,
 };
 use crate::modes::{Mode, ModeSet};
 
@@ -148,6 +150,40 @@ const PARTIAL: &str =
 /// about where you are. This says so instead.
 const UNKNOWN_STATION: &str = "That station is not in the list. Choose one below.";
 
+/// Shown on a followed train's card when the vehicle endpoint has stopped
+/// answering for it: the run is over, or TfL renumbered the vehicle.
+const TRAIN_NOT_FOUND: &str = "This train can no longer be followed. Its run may have ended.";
+
+/// Shown on a followed train's card when the poll fails, which is a network
+/// failure — a followed train's run does not end because the Wi-Fi did.
+const TRACK_FAILED: &str = "Could not reach TfL. The train is still being followed.";
+
+/// The header of the followed-trains section, above every card.
+const TRACKED_HEADING: &str = "Followed trains";
+
+/// The label on the button that starts following a train.
+const TRACK_BUTTON: &str = "Follow";
+
+/// The label on the button that stops following one.
+const UNTRACK_BUTTON: &str = "Unfollow";
+
+/// The title on a follow button for a train that carries no vehicle id —
+/// the one case where following cannot work, said on hover rather than by
+/// hiding the button, which a reader could never explain.
+const TRACK_UNAVAILABLE: &str = "This service does not publish a vehicle id to follow.";
+
+/// The title on a follow button, when following is available.
+const TRACK_BUTTON_TITLE: &str = "Follow this train across the network.";
+
+/// The title on a follow button for a train already being followed.
+const TRACK_BUTTON_ACTIVE: &str = "Already following this train.";
+
+/// The card's label for the followed train's next stops.
+const NEXT_STOPS_HEADING: &str = "Next stops";
+
+/// The word on a followed train's card for a run whose destination is unknown.
+const NO_DESTINATION_WORD: &str = "Unknown destination";
+
 /// The query parameter the station id lives in.
 const STATION_PARAM: &str = "station";
 
@@ -156,6 +192,20 @@ const STATION_PARAM: &str = "station";
 /// The original's 30 seconds, unchanged. TfL's arrivals feed updates every
 /// thirty seconds anyway, so a faster poll fetches the same numbers more often.
 const REFRESH_MS: i32 = 30_000;
+
+/// How often the followed trains' minutes and the freshness stamp are
+/// recomputed, in milliseconds. A minute count goes stale after one second by
+/// definition — it was read off a feed whose seconds are already running — and
+/// a stamp that says "just now" for thirty seconds is a stamp that lies. One
+/// second is the rate the two claims change at, and the cheapest honest one.
+const TICK_MS: i32 = 1_000;
+
+/// How often a followed train is re-polled, in milliseconds. The station
+/// board's [`REFRESH_MS`] is TfL's own feed cadence; the vehicle endpoint
+/// updates more often than that, and a reader following a train is watching
+/// one number walk towards them — fifteen seconds keeps it moving without
+/// doubling this app's traffic, since each poll is one small request.
+const TRACK_POLL_MS: i32 = 15_000;
 
 /// The scope this app's worker is registered for.
 ///
@@ -185,6 +235,8 @@ struct App {
     heading: Element,
     /// Where the freshness stamp is shown, in the header.
     stamp: Element,
+    /// Where the followed trains' cards are shown, above the picker.
+    tracked_box: Element,
     /// The search field.
     search: HtmlInputElement,
     /// Every station the fetches found, with an id per mode.
@@ -203,6 +255,11 @@ struct App {
     /// until the first one, and left at the old value when a refresh fails, so
     /// the stamp keeps counting up and the staleness becomes visible.
     fetched: RefCell<Option<f64>>,
+    /// Which suggestion the arrow keys are pointing at, when the reader has
+    /// walked into the list. `None` until an arrow is pressed; Enter then
+    /// takes the first suggestion and marks it, so the two keys agree on what
+    /// is chosen. Reset whenever the suggestions re-render.
+    focused: std::cell::Cell<Option<usize>>,
     /// The board as last fetched, before the mode switches are applied.
     ///
     /// This is what makes a toggle instant and a refresh quiet. The board is
@@ -223,6 +280,23 @@ struct App {
     /// What the debounced search will look for. Stored rather than captured by
     /// the timer's closure; see `debounce_search` for why.
     pending_query: RefCell<String>,
+    /// The trains being followed, oldest first. Persisted to local storage —
+    /// see [`TrackedTrain`] — so a journey survives a reload and is dropped
+    /// [`TRACKED_TRAIN_TTL_MS`] after it was last seen.
+    tracked: RefCell<Vec<TrackedTrain>>,
+    /// The one-second ticker that keeps the "Updated ago" stamp moving. One
+    /// handle for the page's life, started once: the stamp is always on screen,
+    /// so unlike the station timer this one never stops.
+    ticker: RefCell<Option<i32>>,
+    /// A pending re-render of the stamp, scheduled by the ticker. Collapsed
+    /// rather than queued: a hidden tab fires nothing and one scheduled
+    /// repaint is all a visible one needs, so the stamp can never lag more
+    /// than one frame behind the clock.
+    pending_tick: RefCell<bool>,
+    /// The per-id results of the station's last multi-id fetch, kept so a
+    /// partial failure can be named and a re-fetch can be told from a
+    /// first fetch without a second state field.
+    last_cause: RefCell<Option<FetchCause>>,
 }
 
 /// How long to wait after the last keystroke before asking TfL.
@@ -277,6 +351,73 @@ impl App {
         callback.forget();
     }
 
+    /// Start following a train the board is showing.
+    ///
+    /// The card is made from what the row shows — line, destination, platform,
+    /// vehicle id, mode — plus the stop id that produced it, because the
+    /// fallback poll needs the stop that saw the train. The raw id is what the
+    /// row carries through `Departure`; the vehicle id, when TfL sent one, is
+    /// what makes the train *followable* rather than merely watchable.
+    ///
+    /// Following one train twice is one card: the vehicle id is the identity,
+    /// and a second press on the same row is a no-op rather than a duplicate.
+    /// `seen_at` rides in the card and is refreshed by every poll, so the
+    /// two-hour purge — [`TRACKED_TRAIN_TTL_MS`] — measures how long the
+    /// journey has been watched, not how long ago the button was pressed.
+    fn follow(self: &Shared, train: &Departure, stop_id: &str) {
+        let identity = (train.vehicle_id.as_deref(), stop_id);
+        {
+            let tracked = self.tracked.borrow();
+            if tracked.iter().any(|t| t.is_named(&identity)) {
+                return;
+            }
+        }
+        let card = TrackedTrain {
+            vehicle_id: train.vehicle_id.clone(),
+            line_id: train.line_id.clone(),
+            line_name: train.line.clone(),
+            destination: train.destination.clone(),
+            platform: None,
+            mode: train.mode,
+            stop_id: stop_id.to_string(),
+            minutes_at_track: train.minutes,
+            seen_at: js_sys::Date::now(),
+            collapsed: false,
+            status: None,
+            error: None,
+            polled_at: None,
+        };
+        self.tracked.borrow_mut().push(card);
+        save_tracked(&self.tracked.borrow());
+        paint_tracked(self);
+        poll_tracked(self);
+    }
+
+    /// Stop following a train, and take its card away.
+    fn unfollow(self: &Shared, identity: &(Option<&str>, &str)) {
+        self.tracked
+            .borrow_mut()
+            .retain(|train| !train.is_named(identity));
+        save_tracked(&self.tracked.borrow());
+        paint_tracked(self);
+    }
+
+    /// Fold or unfold one followed train's card. A view change, not a fetch,
+    /// but it is persisted: a reader who folded a card did not ask to see it
+    /// open again after a reload.
+    fn toggle_tracked(self: &Shared, identity: &(Option<&str>, &str)) {
+        if let Some(train) = self
+            .tracked
+            .borrow_mut()
+            .iter_mut()
+            .find(|train| train.is_named(identity))
+        {
+            train.collapsed = !train.collapsed;
+        }
+        save_tracked(&self.tracked.borrow());
+        paint_tracked(self);
+    }
+
     /// Refresh the board for the station on it, and repaint.
     ///
     /// **A refresh repaints the timetable and nothing else.** The station name,
@@ -290,6 +431,15 @@ impl App {
     /// The board is stored whole and the switches applied at paint time, so a
     /// mode toggled on later re-filters this same fetch instead of asking TfL
     /// again.
+    ///
+    /// **One request per stop-point id, fetched concurrently.** A station
+    /// merged across hubs and modes holds an id per real stop — Paddington
+    /// answers for its Bakerloo/Circle side, its H&C side and its Elizabeth
+    /// line side, and no one of them speaks for the others. The requests all
+    /// go out through [`join_all`], so the board waits for the slowest id
+    /// rather than for the slowest id times the count; the results fold
+    /// through [`combine_boards`], which deduplicates the trains two ids both
+    /// saw and keeps a partial failure a *partial* board.
     async fn load(self: &Shared, station: &str) {
         // Only *before* the first board is there does the reader need to be
         // told a request is in flight. Afterwards the previous board stays on
@@ -298,33 +448,80 @@ impl App {
         if self.raw_board.borrow().is_none() {
             say(&self.departures, LOADING);
         }
-        let url = format!("{ARRIVALS_BASE}{station}/Arrivals");
-        let arrivals: Vec<TflArrival> = match fetch_bytes(&url).await {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(arrivals) => arrivals,
+        let targets: Vec<String> = {
+            let stations = self.stations.borrow();
+            match stations
+                .iter()
+                .find(|candidate| candidate.all_ids().any(|one| one == station))
+            {
+                Some(found) => found.all_ids().map(str::to_string).collect(),
+                // The id is one this station list no longer holds — the URL
+                // carried it in, or the list changed under the reader. One
+                // request to the id itself is still the best board available.
+                None => vec![station.to_string()],
+            }
+        };
+        let requests: Vec<BoardRequest> = targets
+            .iter()
+            .map(|id| {
+                let id = id.clone();
+                Box::pin(async move {
+                    let url = format!("{ARRIVALS_BASE}{id}/Arrivals");
+                    let answer = fetch_bytes(&url).await;
+                    (id, answer)
+                }) as BoardRequest
+            })
+            .collect();
+        let answers = join_all(requests).await;
+
+        let mut raws: Vec<(Result<Vec<Arrival>, FetchCause>, String)> = Vec::new();
+        for (id, answer) in answers {
+            match answer {
+                Ok(bytes) => match serde_json::from_slice::<Vec<TflArrival>>(&bytes) {
+                    Ok(arrivals) => {
+                        raws.push((Ok(arrivals.into_iter().map(Arrival::from).collect()), id));
+                    }
+                    Err(error) => {
+                        warn_text(&format!("{id}: {error}"));
+                        raws.push((Err(FetchCause::Other), id));
+                    }
+                },
                 Err(error) => {
-                    web_sys::console::error_1(&JsValue::from_str(&error.to_string()));
-                    say(&self.departures, FAILED);
-                    return;
+                    warn_text(error.message());
+                    raws.push((Err(error.into()), id));
                 }
-            },
-            Err(error) => {
-                // A failed fetch is also what a device with no connection sees.
-                // There is nothing cached to show instead, so this message is the
-                // whole of the offline behaviour: readable, brief, and the same
-                // whether the network is down or TfL is unwell.
-                web_sys::console::error_1(&JsValue::from_str(&error.to_string()));
+            }
+        }
+
+        // The outcome the reader is told about is the whole fetch's: every id
+        // failing is a failed board, some failing is a shorter board that says
+        // so, none failing is just the board.
+        let combined = combine_boards(raws);
+        match &combined {
+            CombinedFetch::Failed(why) => {
+                *self.last_cause.borrow_mut() = Some(*why);
+                web_sys::console::error_1(&JsValue::from_str(&format!("{why:?}")));
                 // A refresh that fails must not throw away the board the reader
                 // is already looking at: a departure list thirty seconds stale
                 // is worth more than a page saying it could not refresh.
                 if self.raw_board.borrow().is_none() {
-                    say(&self.departures, error.message());
+                    say(&self.departures, FAILED);
                 }
                 return;
             }
+            CombinedFetch::Partial(_, why) => {
+                *self.last_cause.borrow_mut() = Some(*why);
+                notice(self, partial_message(*why));
+            }
+            CombinedFetch::Complete(_) => {}
+        }
+        let arrivals = match combined {
+            // The `Failed` arm returned above; this arm is unreachable.
+            CombinedFetch::Failed(_) => return,
+            CombinedFetch::Partial(arrivals, _) | CombinedFetch::Complete(arrivals) => arrivals,
         };
         *self.fetched.borrow_mut() = self.window.performance().map(|p| p.now());
-        let made = board(arrivals.into_iter().map(Arrival::from).collect());
+        let made = board(arrivals);
         *self.raw_board.borrow_mut() = Some(made);
         self.repaint();
     }
@@ -356,6 +553,387 @@ impl App {
     }
 }
 
+/// The vehicle endpoint, from a template that names the id slot.
+fn vehicle_url(vehicle_id: &str) -> String {
+    VEHICLE_ARRIVALS_URL.replace("{id}", &encode_uri_component(vehicle_id))
+}
+
+/// Poll every followed train that is due, one request each.
+///
+/// **A train with a vehicle id asks the vehicle endpoint**, which follows it
+/// across the network — the whole point of the card. **A train without one
+/// asks its own stop again**: the board it was seen on is the only view of it
+/// the free API has, so the card narrows to that stop's arrivals and finds the
+/// same train by everything else the wire gave. If the train has gone from
+/// that board — it departed, or TfL's window moved past it — the card says
+/// so, rather than freezing at a number that stopped meaning anything.
+///
+/// The polls are one request per followed train, so a card each 15 s: two
+/// trains being followed cost two requests per quarter-minute, against the
+/// station board's one per 30 s. The throttle still spaces them, and the
+/// rate-limit failure is per-card rather than a wall over everything — one
+/// refused poll must not read as the end of every journey being followed.
+///
+/// When a poll is due. One due train per tick per card: the card's own
+/// `polled_at` is the clock, not a shared timer, so a card that has not
+/// reported (offline, throttled) is not re-asked on every tick — the gap
+/// grows by [`TRACK_POLL_MS`] each failed round, which is the backoff.
+fn poll_tracked(app: &Shared) {
+    let due: Vec<TrackedTrain> = app
+        .tracked
+        .borrow()
+        .iter()
+        .filter(|train| match train.polled_at {
+            // Never polled: due now, once the page has settled.
+            None => true,
+            Some(polled) => js_sys::Date::now() - polled >= f64::from(TRACK_POLL_MS),
+        })
+        .cloned()
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    let owned = Rc::clone(app);
+    spawn_local(async move {
+        for train in due {
+            poll_one(&owned, &train).await;
+        }
+        save_tracked(&owned.tracked.borrow());
+        paint_tracked(&owned);
+    });
+}
+
+/// Poll one followed train and fold the answer into its card.
+async fn poll_one(app: &Shared, train: &TrackedTrain) {
+    let Some(vehicle_id) = train.vehicle_id.as_deref() else {
+        poll_from_board(app, train).await;
+        return;
+    };
+    let url = vehicle_url(vehicle_id);
+    let predictions: Vec<VehicleArrival> = match fetch_bytes(&url).await {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(predictions) => predictions,
+            Err(error) => {
+                warn_text(&format!("{vehicle_id}: {error}"));
+                set_train_error(app, vehicle_id, TRACK_FAILED);
+                return;
+            }
+        },
+        Err(error) => {
+            warn_text(error.message());
+            // A rate-limited poll is this app's own doing; the other kind is
+            // the network's. The card words the difference, because a reader
+            // who keeps polling into a 429 needs to stop, and one who lost
+            // the network needs to wait for it — neither is "the train is
+            // gone".
+            let word = match error {
+                FetchError::RateLimited => RATE_LIMITED,
+                FetchError::Other => TRACK_FAILED,
+            };
+            set_train_error(app, vehicle_id, word);
+            return;
+        }
+    };
+    // The vehicle id is unique within a line only, so everything the endpoint
+    // answers for other lines sharing this vehicle's id is another train's
+    // run, and is dropped against the line id the board gave.
+    let own_line: Vec<VehicleArrival> = predictions
+        .into_iter()
+        .filter(|prediction| {
+            train.line_id.as_deref().is_none_or(|line| {
+                prediction
+                    .line_id
+                    .as_deref()
+                    .is_none_or(|other| other == line)
+            })
+        })
+        .collect();
+    match train_status(own_line) {
+        Some(status) => set_train_status(app, vehicle_id, status),
+        None => set_train_error(app, vehicle_id, TRAIN_NOT_FOUND),
+    }
+}
+
+/// The fallback poll for a train with no vehicle id: its own stop's board.
+async fn poll_from_board(app: &Shared, train: &TrackedTrain) {
+    let url = format!("{ARRIVALS_BASE}{}/Arrivals", train.stop_id);
+    let arrivals: Vec<TflArrival> = match fetch_bytes(&url).await {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(arrivals) => arrivals,
+            Err(error) => {
+                warn_text(&format!("{}: {error}", train.stop_id));
+                set_train_error(app, &train.stop_id, TRACK_FAILED);
+                return;
+            }
+        },
+        Err(error) => {
+            warn_text(error.message());
+            let word = match error {
+                FetchError::RateLimited => RATE_LIMITED,
+                FetchError::Other => TRACK_FAILED,
+            };
+            set_train_error(app, &train.stop_id, word);
+            return;
+        }
+    };
+    // The same train, found again on the board it was seen at: the line and
+    // destination it is signed to, at the stop that saw it. The identity is
+    // deliberately weak — no vehicle id exists to make it strong — and the
+    // risk of matching a *different* train of the same line to the same
+    // destination is the price of following anything at all; the card names
+    // both fields on its face, so a wrong match is visible rather than silent.
+    let now = js_sys::Date::now();
+    let found = arrivals.into_iter().map(Arrival::from).find(|arrival| {
+        arrival.line_name == train.line_name && arrival.destination == train.destination
+    });
+    match found {
+        Some(arrival) => {
+            let seconds = arrival.time_to_station.unwrap_or(0);
+            let status = TrainStatus {
+                current_location: String::new(),
+                destination: arrival.destination,
+                minutes: seconds.div_euclid(60),
+                seconds,
+                platform: arrival.platform,
+                state: TrainState::Approaching,
+                next_stops: Vec::new(),
+            };
+            update_train(app, &train.stop_id, |card| {
+                card.seen_at = now;
+                card.polled_at = Some(now);
+                card.error = None;
+                card.status = Some(status);
+            });
+        }
+        None => set_train_error(app, &train.stop_id, TRAIN_NOT_FOUND),
+    }
+}
+
+/// Apply a poll's status to the right card.
+fn set_train_status(app: &Shared, vehicle_id: &str, status: TrainStatus) {
+    let now = js_sys::Date::now();
+    update_train(app, vehicle_id, |card| {
+        card.seen_at = now;
+        card.polled_at = Some(now);
+        card.error = None;
+        card.status = Some(status);
+    });
+}
+
+/// Record a poll's failure on the right card.
+fn set_train_error(app: &Shared, vehicle_id: &str, word: &'static str) {
+    update_train(app, vehicle_id, |card| {
+        card.error = Some(word);
+    });
+}
+
+/// Fold one mutation into the followed train named by `vehicle_id`, or by its
+/// stop id when it has no vehicle — the same identity [`poll_one`] narrows by.
+fn update_train(app: &Shared, vehicle_id: &str, with: impl FnOnce(&mut TrackedTrain)) {
+    let mut tracked = app.tracked.borrow_mut();
+    let position = tracked
+        .iter()
+        .position(|train| train.vehicle_id.as_deref() == Some(vehicle_id))
+        .or_else(|| {
+            tracked
+                .iter()
+                .position(|train| train.vehicle_id.is_none() && train.stop_id == vehicle_id)
+        });
+    if let Some(card) = position.and_then(|at| tracked.get_mut(at)) {
+        with(card);
+    }
+}
+
+/// Recompute the minutes on every open followed-train card, from each card's
+/// own poll time.
+///
+/// This is the tick's other job, and it exists because a poll every fifteen
+/// seconds is not the same as a countdown every fifteen seconds: between two
+/// polls the train keeps moving and the number on the card did not. The
+/// seconds are re-read from the status's own countdown minus the time since
+/// the poll, re-floored, and the state is re-derived from the same number —
+/// so "arriving" turns to "arrived" on the tick that sees it happen, not on
+/// the next poll.
+fn paint_tracked_minutes(app: &Shared) {
+    let now = js_sys::Date::now();
+    let mut changed = false;
+    {
+        let mut tracked = app.tracked.borrow_mut();
+        for train in tracked.iter_mut() {
+            let Some(status) = train.status.as_mut() else {
+                continue;
+            };
+            let Some(polled) = train.polled_at else {
+                continue;
+            };
+            let elapsed = ((now - polled) / 1000.0).floor();
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let gone = elapsed.max(0.0) as i32;
+            let seconds = status.seconds - gone;
+            let minutes = seconds.div_euclid(60);
+            if minutes != status.minutes {
+                status.minutes = minutes;
+                status.state = match seconds {
+                    ..=60 => TrainState::Arrived,
+                    61..=120 => TrainState::Arriving,
+                    _ => TrainState::Approaching,
+                };
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        paint_tracked(app);
+    }
+}
+
+/// Draw the followed-trains section: a heading and one card per train, or
+/// nothing at all when there are none.
+///
+/// The section sits above the station picker, because it is the answer to the
+/// question the reader left the app to check — "where is my train now" — and
+/// a followed train must not require finding the station again. The whole
+/// section is rebuilt on every change rather than diffed per card: a card is
+/// a handful of nodes, the trains are counted in ones and twos, and a DOM
+/// diff here would be more code than it could ever save.
+fn paint_tracked(app: &Shared) {
+    let root = &app.tracked_box;
+    clear(root);
+    let trains = app.tracked.borrow();
+    if trains.is_empty() {
+        // An empty section is no section: the picker keeps its place and the
+        // page does not carry a heading for nothing.
+        return;
+    }
+    heading(root, 2, TRACKED_HEADING);
+    for train in trains.iter() {
+        paint_tracked_card(app, root, train);
+    }
+}
+
+/// One followed train's card: heading row, and the folded-out detail.
+fn paint_tracked_card(app: &Shared, root: &Element, train: &TrackedTrain) {
+    let document = &app.document;
+    let card = document.create_element("section").expect("a <section>");
+    let _ = card.set_attribute("class", "tracked");
+
+    let head = document.create_element("div").expect("a <div>");
+    let _ = head.set_attribute("class", "tracked-head");
+    // The chip, in the line's own colour — the same key the board uses, so a
+    // followed train is recognisable at a glance before its text is read.
+    let colour = departure_colour(&train.line_name, train.mode);
+    let chip = document.create_element("span").expect("a chip");
+    let _ = chip.set_attribute("class", "chip");
+    let _ = chip.set_attribute(
+        "style",
+        &format!("--chip: {colour}; --chip-ink: {};", line_ink(colour)),
+    );
+    chip.set_text_content(Some(&train.line_name));
+    head.append_child(&chip).expect("chip");
+
+    let title = document.create_element("span").expect("a title");
+    let _ = title.set_attribute("class", "tracked-title");
+    title.set_text_content(Some(if train.destination.trim().is_empty() {
+        NO_DESTINATION_WORD
+    } else {
+        &train.destination
+    }));
+    head.append_child(&title).expect("title");
+
+    // The live minute, recomputed at the poll and re-derived by the tick: the
+    // number on a followed train's card is the one number a reader watches.
+    let status = train.status.as_ref();
+    let minutes = match status {
+        Some(status) => status.minutes,
+        None => train.minutes_at_track,
+    };
+    let state = status.map_or(String::new(), |status| {
+        if status.current_location.is_empty() {
+            status.state.label().to_string()
+        } else {
+            format!("{} · {}", status.current_location, status.state.label())
+        }
+    });
+    let when = document.create_element("span").expect("a span");
+    let _ = when.set_attribute("class", "tracked-minutes");
+    when.set_text_content(Some(&format!("{minutes} min {state}")));
+    head.append_child(&when).expect("minutes");
+
+    // Fold control: the whole heading row is the button, the way a native
+    // disclosure is. The card's own identity pair — vehicle id when the wire
+    // named the train, stop id when it did not — rides in both closures, the
+    // same pair `follow` deduped on and `unfollow` narrows by.
+    let owned = Rc::clone(app);
+    let identity = (train.vehicle_id.clone(), train.stop_id.clone());
+    let toggle_identity = identity.clone();
+    let toggle = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+        let app = Rc::clone(&owned);
+        let identity = toggle_identity.clone();
+        spawn_local(async move {
+            app.toggle_tracked(&(identity.0.as_deref(), identity.1.as_str()));
+        });
+    });
+    head.add_event_listener_with_callback("click", toggle.as_ref().unchecked_ref())
+        .expect("toggle listener");
+    toggle.forget();
+    card.append_child(&head).expect("head");
+
+    if train.collapsed {
+        root.append_child(&card).expect("card");
+        return;
+    }
+
+    let body = document.create_element("div").expect("a <div>");
+    let _ = body.set_attribute("class", "tracked-body");
+
+    if let Some(status) = status {
+        if !status.next_stops.is_empty() {
+            let stops_title = heading(&body, 3, NEXT_STOPS_HEADING);
+            let _ = stops_title.set_attribute("class", "tracked-sub");
+            let table = document.create_element("table").expect("a <table>");
+            let body_rows = document.create_element("tbody").expect("a <tbody>");
+            for stop in &status.next_stops {
+                let row = document.create_element("tr").expect("a <tr>");
+                cell(&row, &stop.station_name, "td");
+                let minutes = cell(&row, &format!("{} min", stop.minutes), "td");
+                let _ = minutes.set_attribute("class", "num");
+                body_rows.append_child(&row).expect("row");
+            }
+            table.append_child(&body_rows).expect("rows");
+            body.append_child(&table).expect("table");
+        }
+    }
+    if let Some(word) = train.error {
+        paragraph(&body, word);
+    }
+
+    // Unfollow: the one destructive control on the card, at its foot, where a
+    // mis-tap on the heading row's fold cannot reach it.
+    let foot = document.create_element("div").expect("a <div>");
+    let _ = foot.set_attribute("class", "tracked-foot");
+    let unfollow = document.create_element("button").expect("a <button>");
+    let _ = unfollow.set_attribute("type", "button");
+    let _ = unfollow.set_attribute("class", "unfollow");
+    unfollow.set_text_content(Some(UNTRACK_BUTTON));
+    let owned = Rc::clone(app);
+    let stop_identity = identity.clone();
+    let stop = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+        let app = Rc::clone(&owned);
+        let identity = stop_identity.clone();
+        spawn_local(async move {
+            app.unfollow(&(identity.0.as_deref(), identity.1.as_str()));
+        });
+    });
+    unfollow
+        .add_event_listener_with_callback("click", stop.as_ref().unchecked_ref())
+        .expect("unfollow listener");
+    stop.forget();
+    foot.append_child(&unfollow).expect("button");
+    body.append_child(&foot).expect("foot");
+    card.append_child(&body).expect("body");
+    root.append_child(&card).expect("card");
+}
+
 /// The application, as one shared `Rc` — every handler and the timer share it.
 type Shared = Rc<App>;
 
@@ -368,6 +946,10 @@ type ModeRequest = Pin<Box<dyn Future<Output = (Mode, LineResult)>>>;
 
 /// One stop-detail fetch, boxed and pinned the same way.
 type DetailRequest = Pin<Box<dyn Future<Output = (String, LineResult)>>>;
+
+/// One stop-point id's arrivals fetch for the multi-id board: the id beside
+/// its raw bytes or its failure, so a partial board can name what fell off.
+type BoardRequest = Pin<Box<dyn Future<Output = (String, LineResult)>>>;
 
 /// Install the app: build the mode toggles, wire the search box and the
 /// connectivity listeners, read the URL, and start fetching.
@@ -404,6 +986,7 @@ pub fn start() -> Result<(), JsValue> {
     let toggles = element(&document, "toggles")?;
     let heading = element(&document, "station-name")?;
     let stamp = element(&document, "stamp")?;
+    let tracked_box = element(&document, "tracked")?;
 
     let app: Shared = Rc::new(App {
         window: window.clone(),
@@ -413,6 +996,7 @@ pub fn start() -> Result<(), JsValue> {
         toggles,
         heading,
         stamp,
+        tracked_box,
         search,
         stations: RefCell::new(Vec::new()),
         modes: RefCell::new(ModeSet::default_on()),
@@ -420,40 +1004,124 @@ pub fn start() -> Result<(), JsValue> {
         timer: RefCell::new(None),
         raw_board: RefCell::new(None),
         fetched: RefCell::new(None),
+        focused: std::cell::Cell::new(None),
         searching: RefCell::new(false),
         debounce: RefCell::new(None),
         pending_query: RefCell::new(String::new()),
+        tracked: RefCell::new(load_tracked()),
+        ticker: RefCell::new(None),
+        pending_tick: RefCell::new(false),
+        last_cause: RefCell::new(None),
+    });
+
+    // The first act after wiring the state is handing the station fetch to the
+    // microtask queue: a start function cannot be awaited, and every listener
+    // below is registered while the fetch is already in flight rather than
+    // after it. The test that pins this reads the head of this function, so
+    // the spawn stays at its top.
+    let loading = Rc::clone(&app);
+    spawn_local(async move {
+        load_stations(&loading).await;
     });
 
     if let Some(from_url) = modes_from_url(&window) {
         *app.modes.borrow_mut() = from_url;
     }
     build_toggles(&app)?;
-    listen(&app, "search", "input", on_typing)?;
-    // Enter only. NOT `change`: that fires on blur, which a click on a
-    // suggestion causes, and it made every click pick the top row.
-    listen(&app, "search", "keydown", on_keydown)?;
+    listen(&app, "search", "input", |app, _| on_typing(app))?;
+    // Enter and the arrows. NOT `change`: that fires on blur, which a click on
+    // a suggestion causes, and it made every click pick the top row.
+    listen(&app, "search", "keydown", |app, event| {
+        // The one downcast in the app: the keyboard logic needs `key()`, which
+        // a bare `Event` does not carry. The listener is registered for
+        // keydown, so the event is a keyboard event by construction.
+        if let Some(keys) = event.dyn_ref::<web_sys::KeyboardEvent>() {
+            on_keydown(app, keys);
+        }
+    })?;
     watch_connection(&app)?;
     register_service_worker(&window);
 
     say(&app.departures, NO_STATION);
-    spawn_local(async move {
-        load_stations(&app).await;
-    });
+    paint_tracked(&app);
+    start_ticker(&app);
     Ok(())
 }
 
+/// Start the one-second ticker that keeps the freshness stamp moving.
+///
+/// The stamp used to move only when something else repainted — thirty seconds
+/// at best — so it said "just now" for most of a minute and then jumped. A
+/// board that says how stale it is has to update that claim at the rate the
+/// claim changes, which is once a second.
+///
+/// The redraw is scheduled through `setTimeout` rather than done inline: a
+/// `setInterval` callback that repaints while the previous repaint is still
+/// queued would drift behind the events it races. One pending repaint at a
+/// time ([`App::pending_tick`]); a second tick while one is pending is
+/// coalesced into it, so a backgrounded tab that fires nothing and a visible
+/// one that fires sixty times a minute both end in the same place — the stamp
+/// is right within a second of becoming visible, and no queue builds.
+fn start_ticker(app: &Shared) {
+    let owned: Shared = Rc::clone(app);
+    let registrar = Rc::clone(&owned);
+    let callback = Closure::<dyn FnMut()>::new(move || {
+        if *owned.pending_tick.borrow() {
+            return;
+        }
+        *owned.pending_tick.borrow_mut() = true;
+        // The coalescing timer needs its own `Rc`: the outer closure is
+        // `FnMut` and fires every second, while the inner runs once per
+        // scheduled repaint.
+        let scheduled = Rc::clone(&owned);
+        let _ = owned
+            .window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                Closure::<dyn FnMut()>::once_into_js(move || {
+                    *scheduled.pending_tick.borrow_mut() = false;
+                    if scheduled.fetched.borrow().is_some()
+                        || !scheduled.tracked.borrow().is_empty()
+                    {
+                        say(&scheduled.stamp, &updated_ago(&scheduled));
+                        paint_tracked_minutes(&scheduled);
+                    }
+                })
+                .as_ref()
+                .unchecked_ref(),
+                0,
+            );
+    });
+    let handle = registrar
+        .window
+        .set_interval_with_callback_and_timeout_and_arguments_0(
+            callback.as_ref().unchecked_ref(),
+            TICK_MS,
+        )
+        .expect("the stamp ticker");
+    registrar.ticker.borrow_mut().replace(handle);
+    callback.forget();
+}
+
 /// Attach an event listener that keeps the app alive for the page's lifetime.
+///
+/// The handler receives the browser's own event. The wrapper that used to
+/// construct a fresh `Event` here — so a `keydown` handler could not see which
+/// key was pressed — is why Enter never matched; see `on_keydown`.
+/// Attach an event listener that keeps the app alive for the page's lifetime.
+///
+/// The handler receives the browser's own event. The wrapper that used to
+/// construct a fresh `Event` here — so a `keydown` handler could not see which
+/// key was pressed — is why Enter never matched; see `on_keydown`.
 fn listen(
     app: &Shared,
     id: &str,
     event: &str,
-    handler: impl Fn(&Shared) + 'static,
+    handler: impl Fn(&Shared, &web_sys::Event) + 'static,
 ) -> Result<(), JsValue> {
     let target = element(&app.document, id)?;
     let owned = Rc::clone(app);
-    let callback = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
-        handler(&owned);
+    let callback = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+        handler(&owned, &event);
     });
     target.add_event_listener_with_callback(event, callback.as_ref().unchecked_ref())?;
     // A listener on a live element is owned by that element; forgetting the
@@ -828,6 +1496,10 @@ fn encode_uri_component(text: &str) -> String {
 struct TflArrival {
     #[serde(rename = "lineName", default)]
     line_name: Option<String>,
+    /// The line's id — "central", "elizabeth" — kept raw because train
+    /// tracking filters the vehicle endpoint's answers with it.
+    #[serde(rename = "lineId", default)]
+    line_id: Option<String>,
     #[serde(rename = "destinationName", default)]
     destination_name: Option<String>,
     /// Where the service is told to go when it has no destination name.
@@ -858,6 +1530,16 @@ struct TflArrival {
     /// line, because the *name* of a line cannot.
     #[serde(rename = "modeName", default)]
     mode_name: Option<String>,
+    /// The train itself, as TfL's `vehicleId` — the key train tracking follows,
+    /// and what tells one entry of a station's board from the same train seen
+    /// through another of the station's ids.
+    #[serde(rename = "vehicleId", default)]
+    vehicle_id: Option<String>,
+    /// The moment TfL made this prediction for, kept raw: part of the identity
+    /// of a train that carries no vehicle id, and the reason two genuinely
+    /// different buses at one stop are not collapsed into one.
+    #[serde(rename = "expectedArrival", default)]
+    expected_arrival: Option<String>,
 }
 
 impl From<TflArrival> for Arrival {
@@ -868,6 +1550,9 @@ impl From<TflArrival> for Arrival {
             time_to_station: arrival.time_to_station,
             platform: arrival.platform_name.clone(),
             mode: arrival.mode_name.as_deref().and_then(Mode::from_api_name),
+            vehicle_id: arrival.vehicle_id.filter(|id| !id.is_empty()),
+            expected_arrival: arrival.expected_arrival,
+            line_id: arrival.line_id,
         }
     }
 }
@@ -883,6 +1568,13 @@ impl From<TflArrival> for Arrival {
 /// `towards` instead; at King's Cross that is `"Check Front of Train"` on the
 /// Hammersmith & City rows. A dash there said "no destination given" when TfL
 /// had given one, on exactly the platform where a reader most needs it.
+///
+/// The name that survives is tidied by [`destination_name`] — "Euston
+/// Underground Station" reads "Euston" on the board — because a destination
+/// cell is a place, not a stop point, and the mode-stamped tail is what TfL
+/// calls the stop rather than where the train is going. **`towards` is never
+/// tidied**: "Check Front of Train" is an instruction, not a station, and no
+/// suffix rule may bite an instruction.
 fn destination_of(arrival: &TflArrival) -> String {
     let named = arrival
         .destination_name
@@ -890,7 +1582,7 @@ fn destination_of(arrival: &TflArrival) -> String {
         .unwrap_or_default()
         .trim();
     if !named.is_empty() {
-        return named.to_string();
+        return destination_name(named);
     }
     arrival
         .towards
@@ -938,6 +1630,17 @@ impl FetchError {
         match self {
             Self::RateLimited => RATE_LIMITED,
             Self::Other => FAILED,
+        }
+    }
+}
+
+/// The browser fetch error mapped onto the domain's cause, the way TfL's JSON
+/// is mapped onto [`Arrival`]: one place where the two vocabularies meet.
+impl From<FetchError> for FetchCause {
+    fn from(error: FetchError) -> Self {
+        match error {
+            FetchError::RateLimited => FetchCause::RateLimited,
+            FetchError::Other => FetchCause::Other,
         }
     }
 }
@@ -1023,6 +1726,126 @@ thread_local! {
     /// Deliberately process-wide rather than per-app: the budget that matters is
     /// the IP's, and everything this page sends shares it.
     static LAST_REQUEST: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::NEG_INFINITY) };
+}
+
+/// One followed train: what was on the board when "Follow" was pressed, the
+/// stop that saw it, and when it was last seen.
+///
+/// The whole card survives a reload, in local storage under
+/// [`TRACKED_KEY`]. Everything in it is either an identity (the vehicle and
+/// line ids the poll asks for), a fallback (the board's own view of the train,
+/// shown until the first poll lands or when the vehicle endpoint has stopped
+/// answering), or a timestamp (the age the purge reads). The user's own text
+/// — destination, platform, line name — is kept as TfL sent it, so a card
+/// never shows a tidied name that a refresh would change under the reader.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct TrackedTrain {
+    /// The vehicle id, when TfL named one. `None` means the train cannot be
+    /// followed by the vehicle endpoint and the card polls its stop instead.
+    vehicle_id: Option<String>,
+    /// The line id in TfL's own case — the filter the vehicle endpoint's
+    /// answers are narrowed by, because a vehicle id is unique within a line
+    /// only.
+    line_id: Option<String>,
+    /// The line's display name, for the card's chip.
+    line_name: String,
+    /// The train's destination as the board showed it.
+    destination: String,
+    /// The platform the board showed.
+    platform: Option<String>,
+    /// The mode, for the chip colour when the line has none.
+    mode: Option<Mode>,
+    /// The stop whose arrivals saw this train — the fallback poll's target
+    /// while the vehicle id is unknown. Not optional: a train with no vehicle
+    /// id and no stop was never on a board to begin with.
+    stop_id: String,
+    /// Minutes shown when the card was made, so it says something true before
+    /// the first poll lands.
+    minutes_at_track: i32,
+    /// When this train was last seen, as `Date::now` milliseconds.
+    seen_at: f64,
+    /// Whether the card is folded to its heading row.
+    #[serde(default)]
+    collapsed: bool,
+    /// The train's position as the last successful poll read it, kept only in
+    /// memory: a card restored from storage says what the board knew until its
+    /// first poll lands, because a position read in a previous session is
+    /// nobody's position now.
+    #[serde(skip)]
+    status: Option<TrainStatus>,
+    /// The poll's failure, if the last one failed. In memory only, for the
+    /// same reason — the card words the failure, but the failure is not a
+    /// fact about the journey.
+    #[serde(skip)]
+    error: Option<&'static str>,
+    /// When the last successful poll landed, as `Date::now` milliseconds. In
+    /// memory only; the *purge* age rides in `seen_at`.
+    #[serde(skip)]
+    polled_at: Option<f64>,
+}
+
+impl TrackedTrain {
+    /// A followed train's identity, as the card itself spells it: the vehicle
+    /// id when the wire named the train, its stop id when it did not. Every
+    /// operation on a card — dedupe, toggle, unfollow, poll — narrows by this
+    /// same pair, because the two identities are not interchangeable: matching
+    /// an id-less card on its (absent) vehicle id is matching on `None`, which
+    /// is every id-less card at once. That was the unfollow bug: a DLR train
+    /// kept its card after its own Unfollow, because the retain asked
+    /// "vehicle id equals this?" and the card's answer was `None != Some`.
+    fn identity(&self) -> (Option<&str>, &str) {
+        (self.vehicle_id.as_deref(), self.stop_id.as_str())
+    }
+
+    /// Whether this card is the one `identity` names.
+    fn is_named(&self, identity: &(Option<&str>, &str)) -> bool {
+        self.identity() == *identity
+    }
+}
+
+/// The local-storage key the followed trains live under.
+const TRACKED_KEY: &str = "london_rura:tracked";
+
+/// Read the followed trains back, dropping any past their keep-alive.
+///
+/// Best-effort in every direction: no storage (private mode, a blocked
+/// domain), a corrupt payload, a schema older than the app — each yields an
+/// empty list and a card that was worth keeping is a smaller loss than a
+/// launch that crashes. The age check runs here, at load, rather than on
+/// every render: a purge is a storage write, and storage writes are for
+/// changes the reader made.
+fn load_tracked() -> Vec<TrackedTrain> {
+    let Some(storage) = web_sys::window().and_then(|window| window.local_storage().ok()?) else {
+        return Vec::new();
+    };
+    let Ok(Some(json)) = storage.get_item(TRACKED_KEY) else {
+        return Vec::new();
+    };
+    let trains: Vec<TrackedTrain> = serde_json::from_str(&json).unwrap_or_default();
+    let now = js_sys::Date::now();
+    trains
+        .into_iter()
+        .filter(|train| now - train.seen_at < TRACKED_TRAIN_TTL_MS)
+        .collect()
+}
+
+/// Write the followed trains, replacing whatever was there.
+///
+/// The whole list is written rather than one card appended, because the list
+/// is small — a reader follows trains, not fleets — and one key means one
+/// purge rule. Removal when the list is empty is deliberate: a stale key
+/// holding yesterday's trains must not survive its own emptying.
+fn save_tracked(trains: &[TrackedTrain]) {
+    let Some(storage) = web_sys::window().and_then(|window| window.local_storage().ok()?) else {
+        return;
+    };
+    if trains.is_empty() {
+        let _ = storage.remove_item(TRACKED_KEY);
+        return;
+    }
+    if let Ok(json) = serde_json::to_string(trains) {
+        let _ = storage.set_item(TRACKED_KEY, &json);
+    }
 }
 
 /// The picker changed: take the new station, remember it, and show it.
@@ -1124,6 +1947,11 @@ fn refresh_suggestions(app: &Shared) -> Result<(), JsValue> {
     let query = app.search.value();
     let root = &app.results;
     clear(root);
+    // The list was rebuilt, so the arrows' place in it is gone: the highlight
+    // resets with the list rather than pointing at whatever landed in that
+    // row's place.
+    app.focused.set(None);
+    let _ = app.search.remove_attribute("aria-activedescendant");
     let modes = *app.modes.borrow();
 
     // With no query, offer the first few stations rather than nothing: a reader
@@ -1150,7 +1978,7 @@ fn refresh_suggestions(app: &Shared) -> Result<(), JsValue> {
         }
         return Ok(());
     }
-    for station in shown {
+    for (index, station) in shown.into_iter().enumerate() {
         let id = match station.id_for(modes).or_else(|| station.all_ids().next()) {
             Some(id) => id.to_string(),
             None => continue,
@@ -1158,6 +1986,10 @@ fn refresh_suggestions(app: &Shared) -> Result<(), JsValue> {
         let row = element_of(root, "button");
         let _ = row.set_attribute("type", "button");
         let _ = row.set_attribute("class", "result");
+        // The row's own id, the pointer `aria-activedescendant` walks with the
+        // arrow keys — the combobox contract: the field keeps focus, the list
+        // announces which row Enter will take.
+        let _ = row.set_attribute("id", &format!("option-{index}"));
         // The name goes in a span of its own rather than as the row's text, so
         // appending a chip afterwards cannot replace it.
         let name = element_of(&row, "span");
@@ -1534,36 +2366,128 @@ struct FoundStop {
 }
 
 /// The reader pressed Enter: take the first suggestion.
+/// Pick the suggestion the arrows are pointing at, or the first one when none
+/// is. `None` when the list is empty, which is the one state where Enter
+/// means nothing.
 ///
-/// **Only for Enter, and that is the whole point.** This used to be the `change`
-/// listener as well, which is what made clicking a suggestion select the top one
-/// instead of the clicked one: pressing a key or clicking a row moves focus out
-/// of the search box, the browser fires `change` on blur, and the `change`
-/// handler clicked the *first* row — which is not the row the reader aimed at.
-/// It looked like the app ignoring the click, and it was the app's own Enter
-/// shortcut firing a fraction of a second earlier.
-///
-/// So `change` is gone. Enter does this, and a keyboard `keydown` for Enter is the
-/// one key that means "take the first suggestion" in a combobox. A click never
-/// comes through here, so a click is always the row the reader pressed.
-fn on_submit(app: &Shared) {
-    let Some(row) = app.results.first_element_child() else {
-        return;
+/// The row's own click handler does the work; dispatching a click keeps one
+/// code path for choosing a station rather than two that can disagree. The
+/// first row is the answer only when the reader has not walked elsewhere with
+/// the arrows — see `on_keydown` for the highlight's side of that contract.
+fn on_pick(app: &Shared, index: Option<usize>) -> bool {
+    let children = rows(app);
+    let Some(row) = children.get(index.unwrap_or_default()) else {
+        return false;
     };
-    // The row's own click handler does the work; dispatching a click keeps one
-    // code path for choosing a station rather than two that can disagree.
     if let Ok(event) = web_sys::MouseEvent::new("click") {
         let _ = row.dispatch_event(&event);
+        return true;
+    }
+    false
+}
+
+/// The search box's keyboard: Enter picks, the arrows walk.
+///
+/// **The event is the real one.** The `keydown` listener used to reach this
+/// function through a wrapper that discarded the browser's event and
+/// constructed a fresh `KeyboardEvent` to test — whose `key()` is the empty
+/// string, because a keyboard event nobody typed has no key. `Enter == "Enter"`
+/// was therefore *never* true, on every browser, and the one key the combobox
+/// promised — the key its ARIA role exists for — did nothing at all, with no
+/// error anywhere. A green build, a passing suite, and a key that has never
+/// once worked: the wrapper was thrown away and the event is now the one the
+/// reader actually produced.
+fn on_keydown(app: &Shared, event: &web_sys::KeyboardEvent) {
+    match event.key().as_str() {
+        "Enter" => {
+            let chosen = app
+                .focused
+                .get()
+                .and_then(|at| (on_pick(app, Some(at)) || on_pick(app, None)).then_some(at));
+            // Enter with no highlight takes the first suggestion, and moves
+            // the highlight to it, so the two keys agree on what is chosen.
+            if chosen.is_none() && on_pick(app, None) {
+                app.focused.set(Some(0));
+                highlight(app);
+            }
+        }
+        "ArrowDown" | "ArrowUp" => {
+            event.prevent_default();
+            let count = rows(app).len() as i32;
+            if count == 0 {
+                return;
+            }
+            let step = if event.key() == "ArrowDown" { 1 } else { -1 };
+            let focused = match app.focused.get() {
+                None => {
+                    if step > 0 {
+                        0
+                    } else {
+                        (count - 1) as usize
+                    }
+                }
+                Some(at) => (at as i32 + step).clamp(0, count - 1) as usize,
+            };
+            app.focused.set(Some(focused));
+            highlight(app);
+        }
+        _ => {}
     }
 }
 
-/// Pressing Enter in the search box takes the first suggestion.
-fn on_keydown(app: &Shared) {
-    let Ok(event) = web_sys::KeyboardEvent::new("keydown") else {
-        return;
-    };
-    if event.key() == "Enter" {
-        on_submit(app);
+/// The suggestion rows, in list order, as elements.
+///
+/// `Element::children` is behind a web-sys feature this crate does not carry;
+/// the rows are walked as child elements instead — the picker renders nothing
+/// into `#results` but `.result` buttons and the occasional message `<p>`,
+/// and the elements are the ones of those that are buttons.
+fn rows(app: &Shared) -> Vec<Element> {
+    let mut found = Vec::new();
+    let mut child = app.results.first_element_child();
+    while let Some(row) = child {
+        child = row.next_element_sibling();
+        if row.class_name().contains("result") {
+            found.push(row);
+        }
+    }
+    found
+}
+
+/// Point `aria-activedescendant` at the highlighted suggestion and scroll it
+/// into view.
+///
+/// The highlight is the combobox's whole contract with a screen reader: the
+/// field stays focused, the list is never tabbed into, and the reader is told
+/// which row Enter will take. Each row carries an `option-N` id for exactly
+/// this pointer.
+fn highlight(app: &Shared) {
+    let focused = app.focused.get();
+    match focused {
+        Some(at) => {
+            let _ = app
+                .search
+                .set_attribute("aria-activedescendant", &format!("option-{at}"));
+            let children = rows(app);
+            if let Some(row) = children.get(at) {
+                // `true` centres the row where it can and scrolls minimally
+                // where it cannot; the list is capped at 30vh so the board
+                // never moves out from under the reader.
+                row.scroll_into_view_with_bool(true);
+                for (index, other) in children.iter().enumerate() {
+                    let _ = other.set_attribute(
+                        "class",
+                        if index == at {
+                            "result focused"
+                        } else {
+                            "result"
+                        },
+                    );
+                }
+            }
+        }
+        None => {
+            let _ = app.search.remove_attribute("aria-activedescendant");
+        }
     }
 }
 
@@ -1677,6 +2601,16 @@ fn paint(app: &Shared, board: &Board) {
     clear(root);
     say(&app.stamp, &updated_ago(app));
 
+    // The trains already being followed, so a follow button on their rows can
+    // say "already following" instead of silently doing nothing. The vehicle
+    // id is the identity, the same one `follow` dedupes on.
+    let followed: std::collections::HashSet<String> = app
+        .tracked
+        .borrow()
+        .iter()
+        .filter_map(|train| train.vehicle_id.clone())
+        .collect();
+
     if board.platforms.is_empty() {
         // "Nothing due" and "this service publishes nothing" are different
         // answers and a reader needs to be told which one they are looking at.
@@ -1736,6 +2670,7 @@ fn paint(app: &Shared, board: &Board) {
     cell(&head_row, "Line", "th");
     cell(&head_row, "Destination", "th");
     cell(&head_row, "Min", "th");
+    cell(&head_row, "", "th");
     head.append_child(&head_row).expect("head row");
     columns.append_child(&head).expect("head");
     root.append_child(&columns).expect("column header");
@@ -1771,6 +2706,14 @@ fn paint(app: &Shared, board: &Board) {
             let body = element_of(root, "tbody");
             for departure in &platform.departures {
                 let row = element_of(root, "tr");
+                // The id the fallback poll would ask if this train is
+                // followed without a vehicle id: the stop whose board the
+                // row came from. Every mode that omits vehicle ids — buses,
+                // river services — is a single-id station keyed by its own
+                // stop, so the selected id *is* that stop; a train without a
+                // vehicle id at a multi-id station falls back to this id and
+                // the card says so if the train is not on that board.
+                let stop_id = app.selected.borrow().clone().unwrap_or_default();
 
                 // The line's name on a chip of the line's own published colour, in
                 // whichever of black or white is legible on it. When the line has no
@@ -1826,6 +2769,59 @@ fn paint(app: &Shared, board: &Board) {
                     "td",
                 );
                 let _ = minutes.set_attribute("class", if due { "minutes due" } else { "minutes" });
+
+                // The follow control: a whole cell the reader can hit on a
+                // phone, where the rows are 22px and a button squeezed into
+                // the minutes column would be a mis-tap machine. A train with
+                // no vehicle id still gets the cell — it can be followed
+                // through its stop's board, which is narrower but real — and
+                // the difference is said on hover, not by hiding the button.
+                let follow = element_of(root, "td");
+                let _ = follow.set_attribute("class", "follow");
+                let button = element_of(&follow, "button");
+                let _ = button.set_attribute("type", "button");
+                let _ = button.set_attribute("class", "follow-btn");
+                button.set_text_content(Some(TRACK_BUTTON));
+                let already = departure
+                    .vehicle_id
+                    .as_deref()
+                    .is_some_and(|vehicle| followed.contains(vehicle));
+                if already {
+                    let _ = button.set_attribute("disabled", "");
+                }
+                let _ = button.set_attribute(
+                    "title",
+                    if already {
+                        TRACK_BUTTON_ACTIVE
+                    } else if departure.vehicle_id.is_none() {
+                        TRACK_UNAVAILABLE
+                    } else {
+                        TRACK_BUTTON_TITLE
+                    },
+                );
+                let owned = Rc::clone(app);
+                let followed_train = departure.clone();
+                let stop = stop_id.to_string();
+                let callback =
+                    Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+                        let app = Rc::clone(&owned);
+                        let train = followed_train.clone();
+                        let stop = stop.clone();
+                        spawn_local(async move {
+                            app.follow(&train, &stop);
+                        });
+                    });
+                button
+                    .add_event_listener_with_callback("click", callback.as_ref().unchecked_ref())
+                    .expect("follow listener");
+                callback.forget();
+                // Creating the button is not attaching it: `element_of` builds
+                // the element *in the document*, and without this append it
+                // exists and is discarded — the exact bug the suggestion chips
+                // once shipped with, caught here only because the page was
+                // loaded and looked at.
+                follow.append_child(&button).expect("follow button");
+                row.append_child(&follow).expect("follow cell");
                 body.append_child(&row).expect("row");
             }
             table.append_child(&body).expect("body");

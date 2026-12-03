@@ -4,11 +4,14 @@ A London Underground departures board for every station on the TfL network.
 Pick a station and it lists the next trains from each platform, colour-coded by
 line, refreshed every thirty seconds from the live TfL API. It covers the
 Underground, the Elizabeth line, the Overground, the DLR, buses, the cable car,
-cycles and the river, and you choose which of them to show.
+cycles and the river, and you choose which of them to show. You can also follow
+a train and watch its remaining stops walk towards you.
 
 The whole board is a browser app written in Rust and compiled to WebAssembly.
-There is no server, no account, and nothing stored: the only network traffic is
-the departures request, to `api.tfl.gov.uk`, on the station you chose.
+There is no server and no account. The only things stored are the trains you
+follow — in your browser, never anywhere else; clear them and nothing remains.
+The only network traffic is to `api.tfl.gov.uk`, for the station you chose and
+for the trains you follow.
 
 ## Build
 
@@ -55,8 +58,10 @@ Nine modes, switchable from the header and remembered in the link: Underground,
 Elizabeth line, Overground, DLR, National rail, Buses, Cable car, Cycles, River.
 
 Search is fuzzy — it matches the letters of your query in order anywhere in a
-station's name, so `kngs crs` finds King's Cross. Type a street name to find the
-bus stops on it, or the rail station beside it.
+station's name, so `kngs crs` finds King's Cross — and it ignores punctuation,
+so `kings cross` finds it too. The arrow keys walk the suggestions and Enter
+picks one. Type a street name to find the bus stops on it, or the rail station
+beside it.
 
 TfL publishes no departure data for national rail, so choosing one of those
 stations says so rather than showing an empty board.
@@ -64,8 +69,21 @@ stations says so rather than showing an empty board.
 ## Stations
 
 The station list comes from one request per mode rather than the single 17 MB
-request the original made, and the stations are merged by name so an interchange
-is one row with an id per mode. The measurements are in `AGENTS.md`.
+request the original made. The stations are merged two ways — by TfL's hub
+codes and by their bare place names — so an interchange is one row holding an
+id for each of its real stops: Paddington's two Underground halves, its
+Elizabeth line stop, Bank's DLR. A station's board is one request per stop,
+so an interchange shows every mode's trains, and the same train seen by two
+of them appears once. The measurements are in `AGENTS.md`.
+
+## Following a train
+
+Every row has a Follow button. A followed train gets a card above the picker
+that polls TfL every fifteen seconds and shows where the train is now and its
+next stops — refreshed between polls once a second, so the minutes count
+down while you watch. Trains keep their cards across reloads and are
+forgotten two hours after they were last seen. Buses can be followed too,
+though only as far as their own stop's board goes, and the card says so.
 
 ## Checking it actually works
 

@@ -17,7 +17,18 @@
 //! for contrast against it.
 
 /// One mode of transport, as TfL names it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+///
+/// `Serialize`/`Deserialize` (lowercase variant names, so a mode round-trips
+/// as `"tube"`) exist for the persisted followed-train cards only: a card
+/// carries the mode of the train it follows, and serde writes it under the
+/// variant's own name. The API names are [`Mode::api_name`]'s business — the
+/// serde spelling and the API spelling agreeing is a coincidence of both
+/// being lowercase, not a shared rule, and `from_api_name` additionally
+/// carries the aliases serde has no need of.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
     /// The Underground, including the sub-surface lines.
     Tube,

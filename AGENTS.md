@@ -266,7 +266,9 @@ wrong order-of-words all work; a swapped pair does not.
 Everything here was measured against the live API on 2026-09-30, not read off
 a document, because the documentation and the endpoint disagree and the
 endpoint is what the app talks to. The next app to use this API should take
-these numbers rather than re-deriving them.
+these numbers rather than re-deriving them. **The endpoint moved under these
+numbers once already**: re-measured 2026-12-02, the findings below hold, and
+the hubs section above records what grew.
 
 | | |
 |---|---|
@@ -277,6 +279,17 @@ these numbers rather than re-deriving them.
 | `Line/Mode/tube` (line ids only) | 6,717 bytes |
 | CORS on a real GET | `access-control-allow-origin: *` |
 | CORS on a HEAD request | **absent** — do not use HEAD to check CORS here |
+
+Measured 2026-12-02, the additions this app now leans on:
+
+| | |
+|---|---|
+| `StopPoint/Mode/{mode}` rows carrying `hubNaptanCode` | 31% of requestable stop points; the rest still fold by name |
+| stop points whose id *is* a hub code (`HUB…`, TransportInterchange) | 71 in the tube response alone; **every one answers `/Arrivals` with `[]`** |
+| Elizabeth/Overground access areas (`9100…`, `NaptanRailAccessArea`) | named like stops ("Abbey Wood Station"), answer `[]`; live parent is `910G…` |
+| `/Vehicle/{id}/Arrivals` | works for tube and bus; **vehicle ids are unique within a line only** (vehicle `001` answered central, district and northern at once) |
+| Overground arrivals' `lineName` | the sister-line names, bare: `"Mildmay"`, `"Windrush"` at Highbury & Islington |
+| destination names starting "London " | six on the network; four would be mutilated by a "London " strip ("London Bridge" → "Bridge") |
 
 Three findings that each cost something:
 
@@ -369,6 +382,55 @@ Both changes are needed, and neither is sufficient alone. Bytes-only still
 parses 17 MB; per-line only still builds a JS object out of 3 MB. Together the
 largest thing the UI thread ever deserialises is one line's stop points.
 
+## Hubs, and the merge the API grew
+
+Measured 2026-12-02, the mode responses now carry two things the earlier
+measurements did not see:
+
+- **`hubNaptanCode`** on most `940GZZ…`/`910G…` stop points — a hub code
+  (`HUBBAN`, `HUBPAD`, `HUBHHY`) meaning "these stops are one place". 31% of
+  requestable stop points carry one; 201 tube stops still carry none, which is
+  why the bare-place-name fold stays as the fallback and the two keys union.
+- **A stop point per hub whose id is the hub code itself** — `HUBBAN` for
+  Bank, `stopType: TransportInterchange`, riding in the tube response 71
+  times. Measured against `/Arrivals`: **every one answers an empty array**.
+  They are identity anchors, not stops; the index merges through them and
+  `is_requestable` excludes them, so an anchor can never become the id a
+  board is fetched with.
+
+The hub fold buys rows the name fold never could: Highbury & Islington's
+tube and Overground halves (named differently), Whitechapel's three modes,
+Paddington's H&C-side stop ("Paddington (H&C Line)-Underground") beside plain
+Paddington, Bank with its DLR. Measured on the real responses: hub folding
+merges 90 rows against 431 for the name fold alone, and the union of the two
+keys is the only shape that loses neither.
+
+### Why the board is one request per id
+
+A hub-merged station holds an id per real stop, and no single id answers for
+all of them — Paddington's `940GZZLUPAC` (Bakerloo/Circle side) and
+`940GZZLUPAH` (H&C/Circle side) each carry arrivals the other never lists;
+measured live, picking one id showed half the trains and nothing else. So the
+board is one concurrent request per id — `join_all`, not a serial loop, for
+the reason the station fetch is — folded by `combine_boards`, which
+deduplicates the same train seen through two ids (vehicle id **within its
+line**: vehicle `001` answered for Central, District and Northern at once,
+measured) and keeps a partial failure a *partial* board. Blank a board over
+one stale id and you have rebuilt the bug that hid the Elizabeth line.
+
+### The access areas, and the row that could not be fetched
+
+The Elizabeth line and Overground responses also carry `9100…` ids —
+**access areas**, `stopType: NaptanRailAccessArea`, named exactly like real
+stops ("Abbey Wood Station" beside the live "Abbey Wood"). Measured: they
+answer `/Arrivals` with an empty array. They arrive first in their response,
+under the same hub code, so a merge that takes the first name it sees names
+the row after a board that answers nothing. `is_requestable` excludes them,
+and the first *requestable* stop point names the row. This one was caught
+only by loading the page: the station list looked right and the board was
+empty, which is the failure shape this app has been chasing since the
+`stopPointId` bug.
+
 ## The colour scheme, and why
 
 The original was Arial on white with grey borders: legible, and not a board.
@@ -414,6 +476,65 @@ either way. This was caught by looking at a rendered board, not by a test, and
 Both schemes are `prefers-color-scheme` driven, dark first, and the accent is
 darkened to `#8a6d00` in the light scheme so it keeps its contrast against a
 white page.
+
+**The Overground's six sister lines have their own colours, because TfL sends
+them.** Since 2024 the Overground's routes are named — Mildmay, Lioness,
+Windrush, Suffragette, Weaver, Liberty — and measured on the wire at Highbury
+& Islington, arrivals carry `lineName: "Mildmay"` and `lineName: "Windrush"`
+bare. Before the colour table learned the six, every Overground row on an
+interchange's board was the one orange mode fallback, and the naming TfL did
+to make the routes tellable was thrown away at the last step. The bare
+"London Overground" name TfL also sends keeps the mode fallback, because that
+is the one shape the sister lines do not cover. Each of the six clears
+contrast against its own ink, like the twelve; the chip test covers them.
+
+## Followed trains, and the tick
+
+Ported from `kraphtuos/tfl-tracker`, whose train tracker is the one feature
+this board had no answer to: a reader waiting for a specific train wants to
+follow *it*, not re-read a platform.
+
+**Follow** is a per-row button. It makes a card — line, destination, mode,
+the vehicle id, and the stop that produced the row — persisted in local
+storage under one key, purged two hours after the train was last seen. The
+vehicle id is what makes a train *followable*: `/Vehicle/{id}/Arrivals`
+answers with every station on its remaining run, the only endpoint in the
+free API that follows one train across the network. **A vehicle id is unique
+within a line only** — measured: vehicle `001` answered for Central, District
+and Northern at once — so the poll's answers are filtered by the `lineId`
+the board gave, and the id travels with its line everywhere, including in
+the persisted card.
+
+**A train without a vehicle id** — buses, river services — is still
+followable, but only through the board it was seen on: the card re-asks that
+stop's arrivals and finds the same line-to-destination train again. That
+identity is deliberately weak and the card shows both fields, so a wrong
+match is visible; the alternative is refusing to follow the 88, which is the
+reader's actual bus. Every operation on a card (dedupe, fold, unfollow,
+poll) narrows by the card's own identity *pair* — vehicle id when the wire
+named the train, stop id when it did not. Matching an id-less card on its
+absent vehicle id matches every id-less card at once, which is how the first
+version left a DLR card standing after its own Unfollow; the page view found
+it, nothing else could have.
+
+**The tick** is a one-second interval that recomputes the two claims on
+screen that change once a second: the freshness stamp ("Updated 12 seconds
+ago" used to move only when something else repainted, and said "just now"
+for most of a minute) and the followed cards' minutes (a poll every fifteen
+seconds is not a countdown every fifteen seconds; the tick re-floors the
+polled seconds against the time since the poll). Its redraws are coalesced
+through `setTimeout` — one pending repaint at a time — so a hidden tab costs
+nothing and a visible one is never more than a frame behind.
+
+**The keydown listener took the real event.** This is the bug of the section
+below in miniature, and it is worth stating plainly: the listener wrapped
+the browser's event away and tested a freshly constructed `KeyboardEvent`,
+whose `key()` is the empty string, because an event nobody typed carries no
+key. `Enter == "Enter"` was therefore never true — on any browser, ever —
+and the one key the combobox's ARIA role promises did nothing, with no error
+anywhere. A green build, a passing suite, a dead key. The wrapper is gone;
+`on_keydown` receives the event the reader produced, and the arrows and Enter
+are testable only in a browser, which is where they were checked.
 
 ## The bug that four green builds did not catch
 
@@ -558,25 +679,34 @@ Two things that page view is the only way to get:
   `ModeSet` bitmask behind the switches. Pure, and the unit tests pin that every
   mode round-trips through `from_api_name` and is readable on its own chip.
 - `departures.rs`: the whole board, with no browser in it. `is_station` (a name is
-  all it takes), `is_requestable` (does the arrivals endpoint answer for this id),
-  `station_index` (merge per-mode responses by name into one row per place with an
-  id per mode), `Search` (ranked station matching), the sort by `timeToStation`,
+  all it takes), `is_requestable` (does the arrivals endpoint answer for this id —
+  hubs and `9100…` access areas excluded, both measured dead),
+  `station_index` (merge per-mode responses into one row per place with an id per
+  stop, keyed on hub codes and bare place names in union),
+  `combine_boards` (fold one station's per-id fetches; dedupe trains by vehicle id
+  within line; keep a partial failure partial), `Search` (ranked station matching,
+  punctuation folded on both sides), the sort by `timeToStation`,
   the grouping by `platformName` (falling back to "Unknown Platform"), the
   platform ordering by the first run of digits in the name, `floor(timeToStation
-  / 60)`, the ten-per-platform cut, and the line-colour table with its `#666`
-  default. Pure, and the unit tests at the bottom of the file drive all of it
-  with fixture data taken from real responses.
-- `ui.rs`: wasm-only. The fetches to TfL — one per line, joined concurrently,
-  parsed from bytes — the DOM, the thirty-second refresh timer, the
-  `?station=` parameter, the page title, the connectivity notice and the
-  service-worker registration — with its scope stated, and the release of any
-  stale wider one. Every question of *what* to show is answered by
-  `departures.rs`. The entry point is `#[wasm_bindgen(start)]`; see above for
-  why that is not interchangeable with `#[wasm_bindgen]`.
+  / 60)`, the ten-per-platform cut, `destination_name` (the tail-strip a
+  destination cell shows, "London" kept), `train_status` (a followed train's
+  card, from raw vehicle predictions), and the line-colour table with its `#666`
+  default — now including the Overground's six sister lines. Pure, and the unit
+  tests at the bottom of the file drive all of it with fixture data taken from
+  real responses.
+- `ui.rs`: wasm-only. The fetches to TfL — station list one per line, board one
+  per stop-point id, both joined concurrently, parsed from bytes — the DOM, the
+  thirty-second refresh timer, the one-second tick, the followed-train cards and
+  their fifteen-second polls, the `?station=` parameter, the page title, the
+  connectivity notice and the service-worker registration — with its scope
+  stated, and the release of any stale wider one. Every question of *what* to
+  show is answered by `departures.rs`. The entry point is
+  `#[wasm_bindgen(start)]`; see above for why that is not interchangeable with
+  `#[wasm_bindgen]`.
 - `ui.html`: the static shell, copied to `dist/index.html` byte for byte. One
   inline `<style>`, one `<script type="module">`, and empty containers Rust
-  fills: the toggle row, the search field, the suggestion list, the station
-  heading, the freshness stamp and the board. It is dense on purpose — 22px rows,
+  fills: the followed-trains section, the toggle row, the search field, the
+  suggestion list, the station heading, the freshness stamp and the board. It is dense on purpose — 22px rows,
   one column header for the whole board, and the minutes as the only bright
   thing on the page.
 - `service-worker.js`: the shell cache and nothing else; see "Offline" above.
@@ -621,14 +751,15 @@ choice. Each of these was decided deliberately and is pinned by a test:
   board is built from elements, and every value that reaches the page goes
   through `textContent`.
 
-**Elizabeth line stations.** The original's filter is `940GZZLU` and
-`940GZZCR`, kept exactly. The Elizabeth line's own stop points are `940GZZEL`,
-so they are *not* in the board, even though the mode endpoint asks for
-`elizabeth-line` and those stops come back. The list simply holds a mode the
-prefix filter excludes — the original behaved this way too, and the Elizabeth
-line's stations are mostly reached through the `940GZZCR`/`940GZZLU` ids for the
-interchanges that carry it. Keeping the two prefixes unchanged is the
-faithful port; widening them would be a redesign.
+**Elizabeth line stations.** Superseded, and kept for the record: the
+original's filter was `940GZZLU` and `940GZZCR` and the Elizabeth line's own
+stops were `940GZZEL`, so this board once showed the Elizabeth line only
+through the interchanges that carried a tube id. That constraint died with
+the prefix filter itself — modes come from the API now — and the hub merge
+finished the job: an Elizabeth line stop joins its interchange's row on the
+hub code even when every name disagrees ("Paddington" under
+`HUBPAD` beside "Paddington (H&C Line)-Underground"). The one remaining
+Elizabeth-line subtlety is the access areas above.
 
 ## User-visible text never names the implementation
 
@@ -692,6 +823,15 @@ There are no browser tests, no Node and no Chromium. The board's decisions are
 pure and are covered above; everything that touches the DOM is Rust building
 elements rather than a string being parsed, so a browser would be testing the
 DOM library.
+
+**No browser tests, and still three bugs only a browser found.** The access
+areas that named a row after a board that answers empty; the follow button
+created and never appended; the keydown listener testing a synthetic event so
+Enter never matched. This release ran the documented headless loop (serve
+`dist/`, `--dump-dom`, then a CDP script driving clicks and keys) against a
+live build before release, and all three were found that way and only that
+way. The loop stays manual and out of the tree; what changed is that it was
+actually run.
 
 ## The CI check step, and a trap in it
 
@@ -771,7 +911,17 @@ would outlive the app that wrote it.
   slow connection waits for the slowest line rather than the fastest. A single
   line failing is not fatal — the other eleven still load and the notice says
   so — but that line's stations are simply missing until the page is reloaded.
-- `lineName` values are matched exactly against the twelve published lines. A
-  new line, or a renamed one, renders in the `#666` grey until the table in
+- A hub-merged station's board costs one request per stop-point id, and an
+  interchange can hold five (Paddington: two tube halves, Elizabeth, plus the
+  bus stops a reader reaches by search). Issued concurrently, each behind the
+  shared throttle, so a big interchange's board waits for its slowest id —
+  and a partial failure shortens the board and says so rather than blanking
+  it. The single-id version was cheaper and wrong: half the trains, silently.
+- Followed trains are followable only as far as the free API goes: a train
+  with a vehicle id is followed across its run; a bus or river service is
+  followed only through the board it was seen on, and if the train is not on
+  that board the card says so. Cards persist two hours past the last sighting.
+- `lineName` values are matched exactly against the published lines. A new
+  line, or a renamed one, renders in the `#666` grey until the table in
   `departures.rs` learns it. That is the original's behaviour and is a
-  one-line fix.
+  one-line fix — the sister lines were exactly this fix, measured on the wire.

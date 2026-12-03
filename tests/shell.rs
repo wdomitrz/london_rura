@@ -1124,7 +1124,7 @@ fn the_board_is_painted_through_the_mode_filter() {
 fn a_row_is_coloured_by_its_line_or_its_mode() {
     let code = browser_code();
     let paint = code
-        .split("fn paint")
+        .split("fn paint(app: &Shared")
         .nth(1)
         .expect("paint is in the browser layer")
         .split("\nfn ")
@@ -1151,7 +1151,7 @@ fn a_row_is_coloured_by_its_line_or_its_mode() {
 fn the_timetable_groups_by_mode() {
     let code = browser_code();
     let paint = code
-        .split("fn paint")
+        .split("fn paint(app: &Shared")
         .nth(1)
         .expect("paint is in the browser layer")
         .split("\nfn ")
@@ -1317,7 +1317,7 @@ fn the_line_column_fits_the_longest_chip() {
 fn every_platform_gets_its_own_table() {
     let code = browser_code();
     let paint = code
-        .split("fn paint")
+        .split("fn paint(app: &Shared")
         .nth(1)
         .expect("paint is in the browser layer")
         .split("\n/// ")
@@ -1385,6 +1385,9 @@ fn a_board_keeps_every_platform_of_a_single_mode_station() {
         time_to_station: Some(*seconds),
         platform: Some((*platform).to_string()),
         mode: Some(Mode::Tube),
+        vehicle_id: None,
+        expected_arrival: None,
+        line_id: Some("piccadilly".to_string()),
     })
     .collect();
 
