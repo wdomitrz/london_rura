@@ -85,6 +85,19 @@ body {
 }
 main { max-width: 52rem; margin: 0 auto; padding: 8px 10px 40px; }
 
+/* The title is not worth its pixels: the install names the app, and this
+   row's real work is the station name and the stamp beside it. The h1
+   stays in the markup but takes no visible room — the .visually-hidden
+   recipe, stated here so the title's retirement is one rule a reader of
+   the diff can see. */
+h1 {
+  position: absolute;
+  width: 1px; height: 1px;
+  margin: -1px; padding: 0; border: 0;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
 header {
   display: flex;
   align-items: baseline;
@@ -93,12 +106,7 @@ header {
   padding-bottom: 6px;
   border-bottom: 2px solid var(--rule);
 }
-h1 {
-  font-size: 15px;
-  margin: 0;
-  letter-spacing: -0.01em;
-  font-weight: 700;
-}
+/* (The title's own type rule retired with it: nothing visible carries it.) */
 #station-name {
   font-size: 15px;
   font-weight: 700;
